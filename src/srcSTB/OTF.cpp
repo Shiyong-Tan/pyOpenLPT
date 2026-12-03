@@ -65,7 +65,11 @@ void OTF::estimateUniformOTFFromImage(int cam_id, TracerConfig &tracer_config,
   double xc, yc;
   int n_row, n_col;
   int row_min, row_max, col_min, col_max;
-  double r_pt = tracer_config._radius_obj;
+  // Calibration support is independent of score/projection support when set.
+  // Zero preserves the radius-based behavior for existing configurations.
+  double r_pt = tracer_config._otf_fit_radius_px > 0.0
+                    ? tracer_config._otf_fit_radius_px
+                    : tracer_config._radius_obj;
   for (int i = 0; i < img_list.size(); i++) {
     n_row = img_list[i].getDimRow();
     n_col = img_list[i].getDimCol();

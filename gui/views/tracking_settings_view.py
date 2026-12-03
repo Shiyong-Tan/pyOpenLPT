@@ -355,6 +355,26 @@ class TrackingSettingsView(QWidget):
         self.stb_avg_spacing.setValue(30.0)
         stb_grid.addWidget(self.stb_avg_spacing, 2, 2)
         
+        stb_grid.addWidget(QLabel("Convergence Link Radius (vox):"), 3, 0)
+        self.stb_link_radius = QDoubleSpinBox()
+        self.stb_link_radius.setDecimals(4)
+        self.stb_link_radius.setRange(0, 1000)
+        self.stb_link_radius.setSpecialValueText("Automatic")
+        self.stb_link_radius.setValue(0)
+        self.stb_link_radius.setToolTip(
+            "Candidate radius around the predicted short-track position. Automatic uses "
+            "the initial search radius for tracers and the neighbour scale for bubbles."
+        )
+        stb_grid.addWidget(self.stb_link_radius, 3, 2)
+
+        stb_grid.addWidget(QLabel("Retry at Last Position:"), 4, 0)
+        self.stb_link_fallback = QCheckBox()
+        self.stb_link_fallback.setChecked(False)
+        self.stb_link_fallback.setToolTip(
+            "If predicted-position association fails, retry around the last track position."
+        )
+        stb_grid.addWidget(self.stb_link_fallback, 4, 2)
+
         stb_layout.addWidget(stb_group)
 
         # Predict Field Group
@@ -450,6 +470,37 @@ class TrackingSettingsView(QWidget):
         self.tracer_radius.setValue(2.0)
         tracer_grid.addWidget(self.tracer_radius, 1, 2)
         
+        tracer_grid.addWidget(QLabel("Model Support Ratio:"), 2, 0)
+        self.tracer_support_ratio = QDoubleSpinBox()
+        self.tracer_support_ratio.setDecimals(3)
+        self.tracer_support_ratio.setRange(1, 100)
+        self.tracer_support_ratio.setValue(1)
+        self.tracer_support_ratio.setToolTip(
+            "Multiply the tracer radius for model subtraction, addback and shaking support. "
+            "The confidence scoring core retains the tracer radius."
+        )
+        tracer_grid.addWidget(self.tracer_support_ratio, 2, 2)
+
+        tracer_grid.addWidget(QLabel("OTF Fit Radius (px):"), 3, 0)
+        self.tracer_otf_fit_radius = QDoubleSpinBox()
+        self.tracer_otf_fit_radius.setDecimals(3)
+        self.tracer_otf_fit_radius.setRange(0, 100)
+        self.tracer_otf_fit_radius.setSpecialValueText("Automatic")
+        self.tracer_otf_fit_radius.setValue(0)
+        self.tracer_otf_fit_radius.setToolTip(
+            "Independent window radius for OTF estimation. Automatic uses the tracer radius."
+        )
+        tracer_grid.addWidget(self.tracer_otf_fit_radius, 3, 2)
+
+        tracer_grid.addWidget(QLabel("Unclipped Confidence:"), 4, 0)
+        self.tracer_raw_confidence = QCheckBox()
+        self.tracer_raw_confidence.setChecked(True)
+        self.tracer_raw_confidence.setToolTip(
+            "Use the unclipped intensity-ratio score so absent image support can yield zero confidence. "
+            "Disabling restores clipped scoring. Reassess the ghost threshold when switching."
+        )
+        tracer_grid.addWidget(self.tracer_raw_confidence, 4, 2)
+
         tracer_layout.addWidget(tracer_group)
         tracer_layout.addStretch()
         self.obj_stack.addWidget(tracer_page)
@@ -883,6 +934,16 @@ class TrackingSettingsView(QWidget):
             stb_lines.append(f"{self.bubble_min_rad.value()}   # minimum bubble size to track")
             stb_lines.append(f"{self.bubble_max_rad.value()}  # maximum bubble size to track")
             stb_lines.append(f"{self.bubble_sens.value()} # sensitivity of identify circles")
+
+        stb_lines.append("")
+        stb_lines.append("# Optional association and tracer model settings")
+        if self.stb_link_radius.value() > 0:
+            stb_lines.append(f"convergence_link_radius_vox={self.stb_link_radius.value()}")
+        stb_lines.append(f"convergence_link_fallback={str(self.stb_link_fallback.isChecked()).lower()}")
+        if obj_type == "Tracer":
+            stb_lines.append(f"tracer_model_support_ratio={self.tracer_support_ratio.value()}")
+            stb_lines.append(f"otf_fit_radius_px={self.tracer_otf_fit_radius.value()}")
+            stb_lines.append(f"tracer_raw_confidence={str(self.tracer_raw_confidence.isChecked()).lower()}")
 
         stb_config_text = "\n".join(stb_lines) + "\n"
 

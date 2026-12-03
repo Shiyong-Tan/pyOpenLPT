@@ -2,8 +2,10 @@
 #include "ImageIO.h" // ensure correct case
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <sstream>
+#include <stdexcept>
 #include <system_error>
 
 namespace {
@@ -282,6 +284,55 @@ ObjectConfig::readCommonConfig(const std::string &filepath,
 
     _vsc_param._output_path = settings._output_path;
 
+    // Optional named convergence settings follow the legacy positional values.
+    // Consume only our keys so other object-specific extensions remain intact.
+    _stb_param._radius_link_obj = kind() == ObjectKind::Tracer
+                                     ? _stb_param._radius_search_obj
+                                     : _stb_param._radius_search_track;
+    _stb_param._link_last_position_fallback = false;
+    bool have_link_radius = false, have_link_fallback = false;
+    auto trim_option = [](std::string value) {
+      const auto first = value.find_first_not_of(" \t\r\n");
+      if (first == std::string::npos)
+        return std::string{};
+      const auto last = value.find_last_not_of(" \t\r\n");
+      return value.substr(first, last - first + 1);
+    };
+    for (size_t option_id = static_cast<size_t>(id); option_id < lines.size();) {
+      const auto eq = lines[option_id].find('=');
+      if (eq == std::string::npos) {
+        ++option_id;
+        continue;
+      }
+      const auto key = trim_option(lines[option_id].substr(0, eq));
+      const auto value = trim_option(lines[option_id].substr(eq + 1));
+      if (key == "convergence_link_radius_vox") {
+        if (have_link_radius)
+          throw std::invalid_argument("Duplicate convergence link radius");
+        size_t consumed = 0;
+        const double radius_vox = std::stod(value, &consumed);
+        const double radius_mm = radius_vox * settings._voxel_to_mm;
+        if (consumed != value.size() || !std::isfinite(radius_vox) ||
+            radius_vox <= 0.0 || !std::isfinite(radius_mm) || radius_mm <= 0.0)
+          throw std::invalid_argument("Invalid convergence link radius");
+        _stb_param._radius_link_obj = radius_mm;
+        have_link_radius = true;
+      } else if (key == "convergence_link_fallback") {
+        if (have_link_fallback ||
+            (value != "0" && value != "1" && value != "false" && value != "true"))
+          throw std::invalid_argument("Invalid convergence link fallback");
+        _stb_param._link_last_position_fallback = value == "1" || value == "true";
+        have_link_fallback = true;
+      } else {
+        ++option_id;
+        continue;
+      }
+      lines.erase(lines.begin() + option_id);
+    }
+    if (!std::isfinite(_stb_param._radius_link_obj) ||
+        _stb_param._radius_link_obj <= 0.0)
+      throw std::invalid_argument("Initial/convergence link radius must be positive");
+
   } catch (...) {
     THROW_FATAL_CTX(ErrorCode::IOfailure,
                     "Config Error: Failed to parse common config in ",
@@ -299,6 +350,50 @@ bool TracerConfig::readConfig(const std::string &filepath,
   try {
     _min_obj_int = std::stoi(lines[id++]);
     _radius_obj = std::stod(lines[id++]);
+
+    _otf_fit_radius_px = 0.0;
+    _shake_param._tracer_model_support_ratio = 1.0;
+    _shake_param._tracer_raw_confidence = true;
+    bool have_otf_radius = false, have_support_ratio = false, have_raw_confidence = false;
+    for (size_t option_id = static_cast<size_t>(id); option_id < lines.size(); ++option_id) {
+      const auto eq = lines[option_id].find('=');
+      if (eq == std::string::npos)
+        continue;
+      auto trim = [](std::string value) {
+        const auto first = value.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos)
+          return std::string{};
+        return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+      };
+      const auto key = trim(lines[option_id].substr(0, eq));
+      if (key != "otf_fit_radius_px" && key != "tracer_model_support_ratio" &&
+          key != "tracer_raw_confidence")
+        continue;
+      const auto value = trim(lines[option_id].substr(eq + 1));
+      if (key == "tracer_raw_confidence") {
+        if (have_raw_confidence ||
+            (value != "0" && value != "1" && value != "false" && value != "true"))
+          throw std::invalid_argument("Invalid/duplicate tracer raw confidence");
+        _shake_param._tracer_raw_confidence = value == "1" || value == "true";
+        have_raw_confidence = true;
+        continue;
+      }
+      size_t consumed = 0;
+      const double number = std::stod(value, &consumed);
+      if (consumed != value.size() || !std::isfinite(number) || number < 0.0)
+        throw std::invalid_argument("Invalid tracer support/OTF radius");
+      if (key == "otf_fit_radius_px") {
+        if (have_otf_radius)
+          throw std::invalid_argument("Duplicate OTF fit radius");
+        _otf_fit_radius_px = number;
+        have_otf_radius = true;
+      } else {
+        if (have_support_ratio || number < 1.0)
+          throw std::invalid_argument("Invalid/duplicate tracer model support ratio");
+        _shake_param._tracer_model_support_ratio = number;
+        have_support_ratio = true;
+      }
+    }
 
     // Initialize OTF
     _otf.loadParam(settings._n_cam, 5, 5, 5, settings._axis_limit,

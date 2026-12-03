@@ -88,6 +88,8 @@ struct ShakeParam {
   double _thred_ghost = 0.1; // threshold for ghost object removal
   double _shakewidth_min;    // the minimum shake width during shaking loops
   int _ratio_augimg = 2; // the ratio of augmented image size to the object size
+  double _tracer_model_support_ratio = 1.0; // tracer model/subtraction support relative to score radius
+  bool _tracer_raw_confidence = true; // uncapped raw image-support confidence
 };
 
 // STB configuration
@@ -99,6 +101,8 @@ struct STBParam {
                              //  Convergence Phase
   double _radius_search_track; // mm, radius to search for neighbors in the
                                // convergence phase
+  double _radius_link_obj = 0.0; // mm; 0 uses initial radius for tracers, neighbor radius for bubbles
+  bool _link_last_position_fallback = false; // optional retry after velocity prediction
 };
 
 // VSC (Volume Self Calibration) configuration
@@ -196,6 +200,7 @@ public:
   // Object Info
   int _min_obj_int;   // minimum object intensity
   double _radius_obj; // radius of the object in pixels;
+  double _otf_fit_radius_px = 0.0; // 0 uses _radius_obj; otherwise independent calibration window
 
   OTF _otf; // OTF parameters for tracer projection
 
