@@ -111,7 +111,15 @@ Shake::runShake(std::vector<std::unique_ptr<Object3D>> &objs,
       // 2.3 Compute object score (cross-camera aggregation inside your
       // calObjectScore).
       double score = calObjectScore(*objs[i], roi, shake_cam);
-      _score_list[i] *= score;
+      if (_obj_cfg.kind() == ObjectKind::Tracer &&
+          _obj_cfg._shake_param._tracer_raw_confidence) {
+        // Invalid/absent evidence must not survive as a finite positive score.
+        double updated = _score_list[i] * score;
+        _score_list[i] =
+            (std::isfinite(updated) && updated > 0.0) ? updated : 0.0;
+      } else {
+        _score_list[i] *= score;
+      }
     }
     // 4) Δ schedule (halve each loop; clamp to delta_min)
     delta *= 0.5;
@@ -133,17 +141,50 @@ Shake::runShake(std::vector<std::unique_ptr<Object3D>> &objs,
   for (size_t i = 0; i < _score_list.size(); ++i) {
     if (is_repeated[i])
       continue;
+    if (_obj_cfg.kind() == ObjectKind::Tracer &&
+        _obj_cfg._shake_param._tracer_raw_confidence &&
+        (!std::isfinite(_score_list[i]) || _score_list[i] < 0.0))
+      continue;
     sum += _score_list[i];
     ++cnt;
   }
   double mean_score = (cnt ? sum / cnt : 0.0);
+
+  if (_obj_cfg.kind() == ObjectKind::Tracer &&
+      _obj_cfg._shake_param._tracer_raw_confidence && cnt) {
+    // Historical STB excluded scores >30 times the initial mean from the mean.
+    // Keep legitimate bright particles, but stop them raising every other
+    // particle's rejection threshold. Use a stable average to avoid overflow.
+    double initial_mean = 0.0;
+    size_t valid = 0;
+    for (size_t i = 0; i < _score_list.size(); ++i) {
+      const double value = _score_list[i];
+      if (is_repeated[i] || !std::isfinite(value) || value < 0.0)
+        continue;
+      initial_mean += (value - initial_mean) / static_cast<double>(++valid);
+    }
+    mean_score = 0.0;
+    valid = 0;
+    for (size_t i = 0; i < _score_list.size(); ++i) {
+      const double value = _score_list[i];
+      if (is_repeated[i] || !std::isfinite(value) || value < 0.0 ||
+          value / 30.0 > initial_mean)
+        continue;
+      mean_score += (value - mean_score) / static_cast<double>(++valid);
+    }
+  }
 
   const double percent_ghost = _obj_cfg._shake_param._thred_ghost;
 
   for (size_t i = 0; i < n_obj; ++i) {
     if (!objs[i])
       continue;
-    if (_score_list[i] < mean_score * percent_ghost || _score_list[i] == 0.0) {
+    const bool invalid_tracer_score =
+        _obj_cfg.kind() == ObjectKind::Tracer &&
+        _obj_cfg._shake_param._tracer_raw_confidence &&
+        (!std::isfinite(_score_list[i]) || _score_list[i] <= 0.0);
+    if (invalid_tracer_score ||
+        _score_list[i] < mean_score * percent_ghost || _score_list[i] == 0.0) {
       flags[i] |= ObjFlag::Ghost;
     }
   }
@@ -226,6 +267,10 @@ void Shake::calResidueImage(const std::vector<std::unique_ptr<Object3D>> &objs,
       // to a struct.
       const auto sz = _strategy->calROISize(*obj, k);
       double dx = sz.dx, dy = sz.dy;
+      if (_obj_cfg.kind() == ObjectKind::Tracer) {
+        dx *= _obj_cfg._shake_param._tracer_model_support_ratio;
+        dy *= _obj_cfg._shake_param._tracer_model_support_ratio;
+      }
 
       // Compute and clamp ROI bounds to the image
       // projection size: one object size
@@ -256,12 +301,13 @@ void Shake::calResidueImage(const std::vector<std::unique_ptr<Object3D>> &objs,
   } // end per-camera loop
 }
 
-PixelRange Shake::calROIBound(int id_cam, double cx, double cy, double dx,
-                              double dy) const {
-  const int H = _cam_list[id_cam]->getNRow();
-  const int W = _cam_list[id_cam]->getNCol();
+static PixelRange imageROIBound(const Camera &camera, double cx, double cy,
+                               double dx, double dy) {
+  const int H = camera.getNRow();
+  const int W = camera.getNCol();
 
-  if (H <= 0 || W <= 0 || dx <= 0.0 || dy <= 0.0 || cx <= 0 || cy <= 0 ||
+  if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(dx) ||
+      !std::isfinite(dy) || H <= 0 || W <= 0 || dx <= 0.0 || dy <= 0.0 || cx <= 0 || cy <= 0 ||
       cx >= W || cy >= H) {        // for points that are out of range
     return PixelRange{1, 0, 1, 0}; // empty range
   }
@@ -289,6 +335,11 @@ PixelRange Shake::calROIBound(int id_cam, double cx, double cy, double dx,
   return PixelRange{rmin, rmax, cmin, cmax}; // [min, max)
 }
 
+PixelRange Shake::calROIBound(int id_cam, double cx, double cy, double dx,
+                             double dy) const {
+  return imageROIBound(*_cam_list[id_cam], cx, cy, dx, dy);
+}
+
 std::vector<ROIInfo>
 Shake::buildROIInfo(const Object3D &obj,
                     const std::vector<Image> &img_orig) const {
@@ -310,7 +361,13 @@ Shake::buildROIInfo(const Object3D &obj,
     const double dx = std::max(0.0, sz.dx);
     const double dy = std::max(0.0, sz.dy);
 
-    double ratio_region = _obj_cfg._shake_param._ratio_augimg;
+    const double model_ratio =
+        _obj_cfg.kind() == ObjectKind::Tracer
+            ? _obj_cfg._shake_param._tracer_model_support_ratio
+            : 1.0;
+    double ratio_region =
+        std::max(static_cast<double>(_obj_cfg._shake_param._ratio_augimg),
+                 model_ratio);
     const PixelRange roi =
         calROIBound(k, ctr[0], ctr[1], dx * ratio_region, dy * ratio_region);
     roi_info[k]._ROI_range = roi;
@@ -325,7 +382,8 @@ Shake::buildROIInfo(const Object3D &obj,
 
     // creating augmented image
     // project back the object but within the range of project (one object size)
-    const PixelRange range_project = calROIBound(k, ctr[0], ctr[1], dx, dy);
+    const PixelRange range_project =
+        calROIBound(k, ctr[0], ctr[1], dx * model_ratio, dy * model_ratio);
     for (int r = roi.row_min; r < roi.row_max; ++r)
       for (int c = roi.col_min; c < roi.col_max; ++c) {
         double aug = _img_res_list[k](r, c);
@@ -786,6 +844,15 @@ double Shake::calObjectScore(Object3D &obj, std::vector<ROIInfo> &ROI_info,
   // Calculate aggregated ratio
   double ratio = (total_denom > kTiny) ? (total_numer / total_denom) : 1.0;
 
+  if (_obj_cfg.kind() == ObjectKind::Tracer &&
+      _obj_cfg._shake_param._tracer_raw_confidence) {
+    // Confidence is not an amplitude update: do not floor absent evidence at
+    // 2/3. Otherwise a ghost can retain a score of 4/9 after four iterations.
+    if (total_denom <= kTiny || !std::isfinite(ratio) || ratio < 0.0)
+      return 0.0;
+    return std::sqrt(ratio);
+  }
+
   // Paper: "capping the intensity ratio at 3/2 and 2/3"
   ratio = std::max(2.0 / 3.0, std::min(1.5, ratio));
 
@@ -1016,11 +1083,11 @@ TracerShakeStrategy::calShakeResidue(const Object3D &obj_candidate,
     if (isInvalidProjectedCenter(obj2d_center)) {
       continue;
     }
-    double r_px = tr->_r_px;
-    int pred_row_min = std::floor(obj2d_center[1] - r_px),
-        pred_row_max = std::ceil(obj2d_center[1] + r_px + 1);
-    int pred_col_min = std::floor(obj2d_center[0] - r_px),
-        pred_col_max = std::ceil(obj2d_center[0] + r_px + 1);
+    const double r_px =
+        tr->_r_px * _obj_cfg._shake_param._tracer_model_support_ratio;
+    // Use exactly the same half-open support as subtraction and addback.
+    const PixelRange model_range = imageROIBound(
+        *_cam_list[cam], obj2d_center[0], obj2d_center[1], r_px, r_px);
 
     // Iterate over the ROI in FULL image coordinates (left-closed, right-open:
     // [min, max))
@@ -1033,8 +1100,8 @@ TracerShakeStrategy::calShakeResidue(const Object3D &obj_candidate,
         double pred = 0.0;
         // Forward model prediction for this pixel (Gaussian PSF; returns 0
         // outside object size)
-        if (row >= pred_row_min && row < pred_row_max && col >= pred_col_min &&
-            col < pred_col_max)
+        if (row >= model_range.row_min && row < model_range.row_max &&
+            col >= model_range.col_min && col < model_range.col_max)
           pred = project2DInt(obj_candidate, cam, row, col);
 
         const double d = meas - pred;

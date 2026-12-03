@@ -763,7 +763,14 @@ STB::LinkCandidate STB::linkShortTrack(Track const &track, int n_iter,
   const Pt3D &p_last = track._obj3d_list.back()->_pt_center;
 
   const double base_r = _obj_config->_stb_param._radius_search_track;
-  if (base_r <= 0.0)
+  const auto &stb_param = _obj_config->_stb_param;
+  const double link_r = stb_param._radius_link_obj == 0.0
+                            ? (_obj_config->kind() == ObjectKind::Tracer
+                                   ? stb_param._radius_search_obj
+                                   : stb_param._radius_search_track)
+                            : stb_param._radius_link_obj;
+  if (!std::isfinite(base_r) || base_r <= 0.0 ||
+      !std::isfinite(link_r) || link_r <= 0.0)
     return {};
 
   // Iterative expansion factor (grow^step); avoid pow() inside the loop.
@@ -862,19 +869,16 @@ STB::LinkCandidate STB::linkShortTrack(Track const &track, int n_iter,
     const Pt3D est{p_last[0] + vel[0], p_last[1] + vel[1], p_last[2] + vel[2]};
 
     // Expanding object-association radius as well
-    const double r_obj = base_r * factor;
+    const double r_obj = link_r * factor;
 
     best_link = findNN(tree_obj3d, est, r_obj);
     if (best_link.id != UNLINKED) {
       break; // success
     }
 
-    // Optional extra fallback:
-    // If there were zero neighbors, you may also try the zero-velocity point
-    // 'p_last' once more with the same r_obj to be symmetric with legacy
-    // behavior:
-    //
-    if (indices_dists.empty()) {
+    // A last-position retry can help an inaccurate local velocity estimate,
+    // but is opt-in because it can also accept a wrong particle.
+    if (stb_param._link_last_position_fallback && !indices_dists.empty()) {
       best_link = findNN(tree_obj3d, p_last, r_obj);
       if (best_link.id != UNLINKED)
         break;

@@ -76,13 +76,17 @@ void bind_Config(py::module_& m) {
         .def_readwrite("_n_shake_loop", &ShakeParam::_n_shake_loop)
         .def_readwrite("_thred_ghost", &ShakeParam::_thred_ghost)
         .def_readwrite("_shakewidth_min", &ShakeParam::_shakewidth_min)
-        .def_readwrite("_ratio_augimg", &ShakeParam::_ratio_augimg);
+        .def_readwrite("_ratio_augimg", &ShakeParam::_ratio_augimg)
+        .def_readwrite("_tracer_model_support_ratio", &ShakeParam::_tracer_model_support_ratio)
+        .def_readwrite("_tracer_raw_confidence", &ShakeParam::_tracer_raw_confidence);
 
     py::class_<STBParam>(m, "STBParam")
         .def(py::init<>())
         .def_readwrite("_radius_search_obj", &STBParam::_radius_search_obj)
         .def_readwrite("_n_initial_frames", &STBParam::_n_initial_frames)
-        .def_readwrite("_radius_search_track", &STBParam::_radius_search_track);
+        .def_readwrite("_radius_search_track", &STBParam::_radius_search_track)
+        .def_readwrite("_radius_link_obj", &STBParam::_radius_link_obj)
+        .def_readwrite("_link_last_position_fallback", &STBParam::_link_last_position_fallback);
 
     // -------- CreateArgs（提供安全 setter/clear 与接管 Object2D 所有权的方法）--------
     py::class_<CreateArgs>(m, "CreateArgs")
@@ -138,6 +142,7 @@ void bind_Config(py::module_& m) {
         .def_property_readonly("kind", &TracerConfig::kind)
         .def_readwrite("_min_obj_int", &TracerConfig::_min_obj_int)
         .def_readwrite("_radius_obj", &TracerConfig::_radius_obj)
+        .def_readwrite("_otf_fit_radius_px", &TracerConfig::_otf_fit_radius_px)
         .def_readwrite("_otf", &TracerConfig::_otf);
 
     // -------- BubbleConfig --------
