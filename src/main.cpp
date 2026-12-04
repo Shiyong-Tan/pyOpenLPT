@@ -120,6 +120,7 @@ int run_openlpt(const std::string &config_path) {
       frame_start = basic_settings._load_track_frame + 1;
     }
 
+    std::cout << "OPENLPT_FRAME_REPORTING_V1" << std::endl;
     clock_t start = clock();
     for (int frame_id = frame_start; frame_id <= frame_end; ++frame_id) {
       for (int i = 0; i < num_cams; ++i) {
@@ -128,6 +129,7 @@ int run_openlpt(const std::string &config_path) {
       for (auto &stb : stb_objects) {
         stb.processFrame(frame_id, image_list);
       }
+      std::cout << "OPENLPT_FRAME_COMPLETE frame=" << frame_id << std::endl;
     }
     clock_t end = clock();
 

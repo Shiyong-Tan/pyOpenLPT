@@ -3,6 +3,7 @@ matplotlib.use('Agg') # MUST be first
 import matplotlib.pyplot as plt
 import os
 import sys
+import time
 import qtawesome as qta
 from gui.utils.sorting import natural_sorted_by_basename
 from PySide6.QtWidgets import (
@@ -283,6 +284,11 @@ class TrackingView(QWidget):
         self.process.readyReadStandardError.connect(self._handle_stderr)
         self.process.finished.connect(self._on_process_finished)
         self.log_file = None
+        self._tracking_wall_start = None
+        self._tracking_stop_requested = False
+        self._completed_frame_ids = set()
+        self._frame_report_mode = None
+        self._frame_log_buffer = ""
         
         # Cache for statistics
         self.cached_proj_path = None
@@ -949,6 +955,11 @@ class TrackingView(QWidget):
         self._busy_begin('run_tracking', 'Running tracking')
         self.run_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
+        self._tracking_wall_start = time.perf_counter()
+        self._tracking_stop_requested = False
+        self._completed_frame_ids.clear()
+        self._frame_report_mode = self._legacy_frame_report_mode(config_path)
+        self._frame_log_buffer = ""
         if use_python_module:
             # Python -m openlpt <config>
             self.process.start(sys.executable, ["-m", "openlpt", config_path])
@@ -1057,6 +1068,7 @@ class TrackingView(QWidget):
 
     def _stop_tracking(self):
         if self.process.state() != QProcess.ProcessState.NotRunning:
+            self._tracking_stop_requested = True
             self.process.terminate()
             if not self.process.waitForFinished(2000):
                 self.process.kill()
@@ -1351,6 +1363,7 @@ class TrackingView(QWidget):
 
     def _handle_stdout(self):
         data = self.process.readAllStandardOutput().data().decode(errors='replace')
+        self._record_completed_frames(data)
         self._append_log(data)
 
     def _handle_stderr(self):
@@ -1375,16 +1388,95 @@ class TrackingView(QWidget):
             self.log_file.write(text)
             self.log_file.flush()
 
+    @staticmethod
+    def _legacy_frame_report_mode(config_path):
+        """Older backends emit one timing line per STB group, before final saves."""
+        try:
+            with open(config_path, encoding="utf-8-sig") as stream:
+                values = [value for line in stream if (value := line.partition("#")[0].strip())]
+            # BasicSetting reads four fields, two paths per camera, then the
+            # volume limits, voxel scale, output directory and object-type list.
+            n_cam = int(values[3])
+            types = [kind.strip() for kind in values[7 + 2 * n_cam].split(",") if kind.strip()]
+            if n_cam > 0 and len(types) == 1:
+                return "legacy-single"
+        except (OSError, ValueError, IndexError):
+            pass
+        return None
+
+    def _record_completed_frames(self, text, flush=False):
+        """Count complete frame reports without assuming QProcess chunk boundaries."""
+        combined = self._frame_log_buffer + text
+        lines = combined.splitlines(keepends=True)
+        if not flush and lines and not lines[-1].endswith(('\n', '\r')):
+            self._frame_log_buffer = lines.pop()
+        else:
+            self._frame_log_buffer = ""
+
+        for line in lines:
+            line = line.strip()
+            if line == "OPENLPT_FRAME_REPORTING_V1":
+                self._frame_report_mode = "explicit"
+                continue
+            match = re.fullmatch(r"OPENLPT_FRAME_COMPLETE frame=(\d+)", line)
+            if match:
+                self._frame_report_mode = "explicit"
+            elif self._frame_report_mode == "legacy-single":
+                match = re.match(r"Total time for frame\s+(\d+)\s*:", line)
+            if match:
+                self._completed_frame_ids.add(int(match.group(1)))
+
+    @staticmethod
+    def _format_elapsed(seconds):
+        hours, remainder = divmod(max(0.0, seconds), 3600.0)
+        minutes, secs = divmod(remainder, 60.0)
+        return f"{int(hours):02d}:{int(minutes):02d}:{secs:06.3f}"
+
     def _on_process_finished(self, exit_code, exit_status):
         self.run_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        
+
+        self._record_completed_frames("", flush=True)
+        elapsed = None
+        if self._tracking_wall_start is not None:
+            elapsed = time.perf_counter() - self._tracking_wall_start
+
+        stopped = self._tracking_stop_requested
+        failed = exit_code != 0 or exit_status == QProcess.ExitStatus.CrashExit
+        status_str = (
+            "after a user stop"
+            if stopped
+            else (f"with exit code {exit_code}" if failed else "successfully")
+        )
+        self._append_log(f"\n[Info] Tracking finished {status_str}.\n")
+
+        if elapsed is not None:
+            frame_count = len(self._completed_frame_ids)
+            event = "until user stop" if stopped else ("until failure" if failed else "for complete run")
+            self._append_log(
+                f"[Timing] End-to-end wall time {event}: "
+                f"{self._format_elapsed(elapsed)} ({elapsed:.3f} s).\n"
+            )
+            if frame_count:
+                self._append_log(
+                    f"[Timing] Completed frames: {frame_count}; effective average: "
+                    f"{elapsed / frame_count:.3f} s/frame.\n"
+                )
+            elif self._frame_report_mode is None:
+                self._append_log("[Timing] Completed-frame count unavailable from this backend.\n")
+            else:
+                self._append_log("[Timing] Completed frames: 0.\n")
+            self._append_log(
+                "[Timing] Includes backend startup, image input, LPT computation, "
+                "result output, and shutdown.\n"
+            )
+
         if self.log_file:
             self.log_file.close()
             self.log_file = None
-            
-        status_str = "Successfully" if exit_code == 0 else f"with exit code {exit_code}"
-        self.log_text.append(f"\n[Info] Tracking finished {status_str}.")
+
+        self._tracking_wall_start = None
+        self._tracking_stop_requested = False
         self._busy_end('run_tracking')
 
     def _load_track_statistics(self, force=False):
