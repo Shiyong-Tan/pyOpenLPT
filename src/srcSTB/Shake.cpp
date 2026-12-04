@@ -1127,8 +1127,7 @@ BubbleShakeStrategy::selectShakeCam(const Object3D &obj,
     const auto *bb2d = dynamic_cast<const Bubble2D *>(base);
     const double r_px = bb2d->_r_px;
 
-    // 4) Run circle detection (small-radius branch uses centered square crop +
-    // 2x upsampling)
+    // Keep each candidate's camera crop on the CPU to avoid a device round trip per crop.
     std::vector<Pt2D> centers;
     std::vector<double> radii;
     std::vector<double> metrics;
@@ -1157,8 +1156,8 @@ BubbleShakeStrategy::selectShakeCam(const Object3D &obj,
       rmin = 2.0;
       rmax = std::ceil(r_px) * 2.0 + 6.0; // keep your original heuristic
       sense = 0.95;
-      metrics = circle_id.BubbleCenterAndSizeByCircle(centers, radii, rmin,
-                                                      rmax, sense);
+      metrics = circle_id.findCircles(centers, radii, rmin, rmax, sense,
+                                      CircleIdentifier::MorphologyBackend::Cpu);
 
       // 4.d) restore to original scale
       for (size_t i = 0; i < centers.size(); ++i) {
@@ -1171,8 +1170,8 @@ BubbleShakeStrategy::selectShakeCam(const Object3D &obj,
       rmin = std::max(2.0, r_px * 0.5);
       rmax = std::ceil(r_px) + 3.0; // keep your original heuristic
       sense = 0.95;
-      metrics = circle_id.BubbleCenterAndSizeByCircle(centers, radii, rmin,
-                                                      rmax, sense);
+      metrics = circle_id.findCircles(centers, radii, rmin, rmax, sense,
+                                      CircleIdentifier::MorphologyBackend::Cpu);
     }
 
     // 5) Decide validity

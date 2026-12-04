@@ -83,6 +83,13 @@ std::vector<double> CircleIdentifier::BubbleCenterAndSizeByCircle(
     std::vector<double> &radius,
     double rmin, double rmax, double sense)
 {
+  return findCircles(center, radius, rmin, rmax, sense, MorphologyBackend::PreferGpu);
+}
+
+std::vector<double> CircleIdentifier::findCircles(
+    std::vector<Pt2D> &center, std::vector<double> &radius,
+    double rmin, double rmax, double sense, [[maybe_unused]] MorphologyBackend backend)
+{
   coder::array<double, 2U> centers;
   coder::array<double, 2U> radii;
   coder::array<double, 2U> metrics;
@@ -250,8 +257,9 @@ std::vector<double> CircleIdentifier::BubbleCenterAndSizeByCircle(
           auto *morph_current = &expl_temp_bw;
           auto *morph_next = &bwpre;
 #ifdef OPENLPT_ENABLE_GPU_EXACT_MORPHOLOGY
-          const bool gpu_morphology_complete = openlptGpuExactMorphology(
-              Hd.data(), Hd.size(0), Hd.size(1), expl_temp_bw.data());
+          const bool gpu_morphology_complete =
+              backend == MorphologyBackend::PreferGpu &&
+              openlptGpuExactMorphology(Hd.data(), Hd.size(0), Hd.size(1), expl_temp_bw.data());
 #else
           const bool gpu_morphology_complete = false;
 #endif
