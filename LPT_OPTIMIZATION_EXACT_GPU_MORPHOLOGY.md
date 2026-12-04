@@ -44,6 +44,28 @@ Two Boolean device buffers alternate current/next roles exactly as in PR #10.
 The final Boolean image is copied back only after convergence, then the original
 CPU `regionprops` and all later processing continue unchanged.
 
+## Where CUDA is used
+
+The Bubble object finder can use CUDA for the full image and for detector
+tiles. During Shake refinement, each bubble is checked on a separate crop
+from each active camera. Those calls use the existing CPU propagation loop.
+This saves device transfers and per-iteration waits on many small crops. The
+choice follows the caller and applies to both radius branches in Shake.
+
+Four-frame measurements on an RTX 5070 Ti used the same four physical CPU cores
+and two runs per condition with the order reversed. Times are median elapsed
+seconds including image reads, detection, tracking and output. The CPU column
+used the revised CUDA-capable executable with the device hidden.
+
+| Frames 0–3 | CPU | GPU including Shake crops | GPU with Shake crops on CPU |
+| --- | ---: | ---: | ---: |
+| T3 original benchmark configuration | 72.70 | 20.19 | 20.06 |
+| Repository `test_STB_Bubble` fixture | 27.15 | 37.44 | 20.73 |
+
+All 15 result files in every run matched the corresponding CPU reference by
+SHA-256. GPU calls fell from 2,948 to 640 on T3 and from 37,451 to 320 on the
+repository fixture.
+
 ## Failure behavior and CPU compatibility
 
 CUDA support is build-time optional and OFF by default. When enabled, every host
@@ -55,7 +77,7 @@ The backend prints its selected device and, at shutdown, call, iteration,
 failure, and CPU-fallback evidence. This makes a silent partial GPU failure
 visible in production logs.
 
-## Validation dataset and conditions
+## Earlier validation with CUDA on both detection and Shake crops
 
 - Dataset: `H:\20260612\T3`
 - Inputs: original `camFile` and `imgFile` lists; VSC disabled
