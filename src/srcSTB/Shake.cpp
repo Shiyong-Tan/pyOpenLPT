@@ -1097,28 +1097,35 @@ BubbleShakeStrategy::getResizedBubbleRef(int cam, int npix) const {
   return std::make_shared<const Image>(bb_resizer.ResizeBubble(
       bb_cfg._bb_ref_img[cam], npix, _cam_list[cam]->max_intensity));
 #else
+  const auto &reference = static_cast<const BubbleConfig &>(_obj_cfg)._bb_ref_img;
+  const auto revision = reference.revision();
+  const double max_intensity = _cam_list[cam]->max_intensity;
   const RefCacheKey key{cam, npix};
+  auto cached = [&]() -> std::shared_ptr<const Image> {
+    if (!reference.hasMutableView()) {
+      const auto it = _ref_cache.find(key);
+      if (it != _ref_cache.end() && it->second.revision == revision &&
+          it->second.max_intensity == max_intensity)
+        return it->second.image;
+    }
+    return {};
+  };
   {
     std::shared_lock<std::shared_mutex> read_lock(_ref_cache_mutex);
-    const auto found = _ref_cache.find(key);
-    if (found != _ref_cache.end()) {
-      return found->second;
-    }
+    if (auto found = cached())
+      return found;
   }
 
-  // Serialize misses, including generated-code first use, and check again in
-  // case another worker populated this key while this worker was waiting.
+  // Serialize misses, including generated-code first use, and check again.
   std::unique_lock<std::shared_mutex> write_lock(_ref_cache_mutex);
-  const auto found = _ref_cache.find(key);
-  if (found != _ref_cache.end()) {
-    return found->second;
-  }
+  if (auto found = cached())
+    return found;
 
-  const auto &bb_cfg = static_cast<const BubbleConfig &>(_obj_cfg);
   BubbleResize bb_resizer;
   auto resized = std::make_shared<const Image>(bb_resizer.ResizeBubble(
-      bb_cfg._bb_ref_img[cam], npix, _cam_list[cam]->max_intensity));
-  _ref_cache.emplace(key, resized);
+      reference[cam], npix, max_intensity));
+  if (!reference.hasMutableView())
+    _ref_cache.insert_or_assign(key, RefCacheEntry{revision, max_intensity, resized});
   return resized;
 #endif
 }

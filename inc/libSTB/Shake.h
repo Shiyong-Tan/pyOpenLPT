@@ -213,12 +213,18 @@ public:
 private:
   using RefCacheKey = std::pair<int, int>; // (camera id, odd template size)
 
+  struct RefCacheEntry {
+    std::uint64_t revision;
+    double max_intensity;
+    std::shared_ptr<const Image> image;
+  };
+
   // Cache only resizes of the immutable BubbleRefImg input. Dynamic images
   // derived from an object's ROI must continue to be resized independently.
   std::shared_ptr<const Image> getResizedBubbleRef(int cam, int npix) const;
 
   mutable std::shared_mutex _ref_cache_mutex;
-  mutable std::map<RefCacheKey, std::shared_ptr<const Image>> _ref_cache;
+  mutable std::map<RefCacheKey, RefCacheEntry> _ref_cache;
 };
 
 #endif // !SHAKE_H

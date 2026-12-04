@@ -19,10 +19,14 @@ void bind_BubbleRefImg(py::module_ &m) {
       .def("getIntRef", &BubbleRefImg::getIntRef, py::arg("camID"),
            py::return_value_policy::reference_internal)
 
-      .def("__getitem__",
-           (const Image &(BubbleRefImg::*)(size_t) const) &
-               BubbleRefImg::operator[],
-           py::return_value_policy::reference_internal)
+      .def("__getitem__", [](BubbleRefImg &self, int cam) {
+        auto view = self.mutableImageView(cam);
+        // Keep the particular pixels alive when the parent loads a new reference.
+        py::capsule owner(new std::shared_ptr<Image>(view), [](void *ptr) {
+          delete static_cast<std::shared_ptr<Image> *>(ptr);
+        });
+        return py::cast(view.get(), py::return_value_policy::reference_internal, owner);
+      })
 
       .def(
           "calBubbleRefImg",
