@@ -120,9 +120,9 @@ public:
     }
 
     static_assert(sizeof(bool) == sizeof(std::uint8_t));
-    if (!check(cudaMemcpyAsync(output, next, count * sizeof(std::uint8_t),
-                               cudaMemcpyDeviceToHost, stream_)) ||
-        !check(cudaStreamSynchronize(stream_)))
+    // The final change-flag read already synchronized the producing stream.
+    if (!check(cudaMemcpy(output, next, count * sizeof(std::uint8_t),
+                          cudaMemcpyDeviceToHost)))
       return false;
 
     g_iterations.fetch_add(local_iterations, std::memory_order_relaxed);

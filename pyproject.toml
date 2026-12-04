@@ -66,7 +66,7 @@ skip = ["*-win32", "*-manylinux_i686", "*-musllinux_*", "pp*"]
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 test-requires = "pytest"
-test-command = "python -c \"import openlpt; print('OpenLPT imported successfully')\""
+test-command = "python -c \"import openlpt, pyopenlpt; assert openlpt.pyopenlpt is pyopenlpt; pyopenlpt.BasicSetting()\""
 
 [tool.cibuildwheel.linux]
 # Manylinux images have either yum/dnf or apt-get.

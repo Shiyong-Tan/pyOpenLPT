@@ -245,9 +245,6 @@ std::vector<double> CircleIdentifier::BubbleCenterAndSizeByCircle(
           std::memset(&np.NeighborSubscriptOffsets[0], 0, 18U * sizeof(int));
           expl_temp_bw.set_size(Hd.size(0), Hd.size(1));
           loop_ub = Hd.size(0) * Hd.size(1);
-          for (i = 0; i < loop_ub; i++) {
-              expl_temp_bw[i] = true;
-          }
           continuePropagation = true;
           bwpre.set_size(expl_temp_bw.size(0), expl_temp_bw.size(1));
           auto *morph_current = &expl_temp_bw;
@@ -259,6 +256,10 @@ std::vector<double> CircleIdentifier::BubbleCenterAndSizeByCircle(
           const bool gpu_morphology_complete = false;
 #endif
           if (!gpu_morphology_complete) {
+            // A failed device transfer may have written a prefix of the host mask.
+            for (i = 0; i < loop_ub; i++) {
+              expl_temp_bw[i] = true;
+            }
             while (continuePropagation) {
               bool p;
               b_np[0] = np.ImageSize[0];
