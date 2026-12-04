@@ -5,13 +5,39 @@
 #include <iostream>
 #include <tiffio.h>
 
+BubbleRefImg::BubbleRefImg(const BubbleRefImg &other)
+    : _is_valid(other._is_valid),
+      _images(std::make_shared<std::vector<Image>>(*other._images)),
+      _revision(_next_revision.fetch_add(1, std::memory_order_relaxed)),
+      _intRef_list(other._intRef_list) {}
+
+BubbleRefImg &BubbleRefImg::operator=(const BubbleRefImg &other) {
+  if (this != &other) {
+    BubbleRefImg replacement(other);
+    _images.swap(replacement._images);
+    _intRef_list.swap(replacement._intRef_list);
+    _is_valid = replacement._is_valid;
+    _revision = replacement._revision;
+    _has_mutable_view = false;
+  }
+  return *this;
+}
+
+void BubbleRefImg::beginUpdate() {
+  if (_has_mutable_view) {
+    _images = std::make_shared<std::vector<Image>>();
+    _has_mutable_view = false;
+  }
+  _revision = _next_revision.fetch_add(1, std::memory_order_relaxed);
+}
+
 // Build bubble reference images (one per active camera) from the current 3D
 // reconstruction and all raw 2D detections. Succeeds only if *every* active
 // camera builds a template.
 //
 // Contract
 //  - Returns true IFF every active camera produced a valid reference image.
-//  - _img_Ref_list / _intRef_list are resized to cams.size(), aligned by camera
+//  - images / _intRef_list are resized to cams.size(), aligned by camera
 //  index.
 //  - No ownership is taken; all inputs are read-only.
 //  - Pixel windows use half-open ranges [min, max).
@@ -35,7 +61,9 @@ bool BubbleRefImg::calBubbleRefImg(
     const std::vector<std::shared_ptr<::Camera>> &camera_models,
     const std::vector<Image> &img_input,
     std::string output_folder, double r_thres, int n_bb_thres) {
-  _img_Ref_list.clear();
+  beginUpdate();
+  auto &images = *_images;
+  images.clear();
   _intRef_list.clear();
 
   const int n_cam = static_cast<int>(camera_models.size());
@@ -121,19 +149,19 @@ bool BubbleRefImg::calBubbleRefImg(
   }
 
   // ---- 3) Allocate outputs aligned with cameras ----
-  _img_Ref_list.assign(n_cam, Image{});
+  images.assign(n_cam, Image{});
   _intRef_list.assign(n_cam, 0.0);
 
   // ---- 4) Build reference image for EVERY camera; any failure -> false ----
   for (int cam = 0; cam < n_cam; ++cam) {
     const int npix = static_cast<int>(std::round(dia_ref[cam]));
     if (npix <= 0) {
-      _img_Ref_list.clear();
+      images.clear();
       _intRef_list.clear();
       return false;
     }
 
-    _img_Ref_list[cam] = Image(npix, npix, 0.0);
+    images[cam] = Image(npix, npix, 0.0);
 
     const int nrow = img_input[cam].getDimRow();
     const int ncol = img_input[cam].getDimCol();
@@ -223,7 +251,7 @@ bool BubbleRefImg::calBubbleRefImg(
         ++cnt;
       }
     if (cnt == 0) {
-      _img_Ref_list.clear();
+      images.clear();
       _intRef_list.clear();
       return false;
     }
@@ -236,7 +264,7 @@ bool BubbleRefImg::calBubbleRefImg(
         ++n_eff;
     }
     if (n_eff < n_bb_thres) {
-      _img_Ref_list.clear();
+      images.clear();
       _intRef_list.clear();
       return false; // not enough qualified samples overall
     }
@@ -255,7 +283,7 @@ bool BubbleRefImg::calBubbleRefImg(
       for (int xx = 0; xx < npix; ++xx) {
         // const double d = std::hypot(yy - cy, xx - cx);
         // if (d >= rr) {
-        //     _img_Ref_list[cam](yy, xx) = 0.0;
+        //     images[cam](yy, xx) = 0.0;
         //     continue; // outside the effective disk
         // }
 
@@ -269,12 +297,12 @@ bool BubbleRefImg::calBubbleRefImg(
         }
 
         if (navg < n_bb_thres) {
-          _img_Ref_list.clear();
+          images.clear();
           _intRef_list.clear();
           return false; // not enough contributing samples at this pixel
         }
 
-        _img_Ref_list[cam](yy, xx) = acc / navg;
+        images[cam](yy, xx) = acc / navg;
       }
     }
 
@@ -289,7 +317,7 @@ bool BubbleRefImg::calBubbleRefImg(
       for (int col = 0; col < npix; ++col) {
         const double d = std::hypot(row - cy2, col - cx2);
         if (d < rr2) {
-          sum += _img_Ref_list[cam](row, col);
+          sum += images[cam](row, col);
           ++nsum;
         }
       }
@@ -313,6 +341,7 @@ bool BubbleRefImg::calBubbleRefImg(
 // -------------------- Persistence --------------------
 
 bool BubbleRefImg::saveRefImg(std::string folder, int n_cam) const {
+  const auto &images = *_images;
   if (!_is_valid)
     return false;
   namespace fs = std::filesystem;
@@ -324,17 +353,17 @@ bool BubbleRefImg::saveRefImg(std::string folder, int n_cam) const {
     folder += "/";
 
   for (int i = 0; i < n_cam; ++i) {
-    if (i >= static_cast<int>(_img_Ref_list.size()))
+    if (i >= static_cast<int>(images.size()))
       break;
     std::string path = folder + "BubbleRefImg_" + std::to_string(i) + ".tif";
 
     // Check max intensity to decide bit depth
     double max_val = 0.0;
-    int rows = _img_Ref_list[i].getDimRow();
-    int cols = _img_Ref_list[i].getDimCol();
+    int rows = images[i].getDimRow();
+    int cols = images[i].getDimCol();
     for (int r = 0; r < rows; ++r) {
       for (int c = 0; c < cols; ++c) {
-        double val = _img_Ref_list[i](r, c);
+        double val = images[i](r, c);
         if (val > max_val)
           max_val = val;
       }
@@ -346,21 +375,23 @@ bool BubbleRefImg::saveRefImg(std::string folder, int n_cam) const {
     else if (max_val <= 65535.0)
       bits = 16;
 
-    _img_Ref_list[i].save(path, bits);
+    images[i].save(path, bits);
   }
   return true;
 }
 
 bool BubbleRefImg::loadRefImg(std::string folder, int n_cam) {
+  beginUpdate();
+  auto &images = *_images;
   namespace fs = std::filesystem;
 
   // ensure folder ends with separator
   if (folder.back() != '/' && folder.back() != '\\')
     folder += "/";
 
-  _img_Ref_list.clear();
+  images.clear();
   _intRef_list.clear();
-  _img_Ref_list.resize(n_cam);
+  images.resize(n_cam);
   _intRef_list.resize(n_cam);
 
   for (int i = 0; i < n_cam; ++i) {
@@ -422,7 +453,7 @@ bool BubbleRefImg::loadRefImg(std::string folder, int n_cam) {
     _TIFFfree(buf);
     TIFFClose(tif);
 
-    _img_Ref_list[i] = std::move(img);
+    images[i] = std::move(img);
 
     // Recalculate Intensity (Mean within inscribed circle)
     double sum = 0.0;
@@ -435,7 +466,7 @@ bool BubbleRefImg::loadRefImg(std::string folder, int n_cam) {
       for (int col = 0; col < npix; ++col) {
         const double d = std::hypot(row - cy2, col - cx2);
         if (d < rr2) {
-          sum += _img_Ref_list[i](row, col);
+          sum += images[i](row, col);
           ++nsum;
         }
       }
