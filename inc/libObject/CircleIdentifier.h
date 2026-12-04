@@ -40,12 +40,17 @@
 // Type Definitions
 class CircleIdentifier {
 public:
+  enum class MorphologyBackend { PreferGpu, Cpu };
+
   CircleIdentifier(Image const &img_input);
   ~CircleIdentifier();
   std::vector<double> BubbleCenterAndSizeByCircle(std::vector<Pt2D> &center,
                                                   std::vector<double> &radius,
                                                   double rmin, double rmax,
                                                   double sense);
+  std::vector<double> findCircles(std::vector<Pt2D> &center, std::vector<double> &radius,
+                                  double rmin, double rmax, double sense,
+                                  MorphologyBackend backend);
 
 private:
   coder::array<unsigned char, 2U> img;
