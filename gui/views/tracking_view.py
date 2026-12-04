@@ -286,6 +286,7 @@ class TrackingView(QWidget):
         self._tracking_wall_start = None
         self._tracking_stop_requested = False
         self._completed_frame_ids = set()
+        self._frame_report_mode = None
         self._frame_log_buffer = ""
         
         # Cache for statistics
@@ -956,6 +957,7 @@ class TrackingView(QWidget):
         self._tracking_wall_start = time.perf_counter()
         self._tracking_stop_requested = False
         self._completed_frame_ids.clear()
+        self._frame_report_mode = self._legacy_frame_report_mode(config_path)
         self._frame_log_buffer = ""
         if use_python_module:
             # Python -m openlpt <config>
@@ -1385,6 +1387,22 @@ class TrackingView(QWidget):
             self.log_file.write(text)
             self.log_file.flush()
 
+    @staticmethod
+    def _legacy_frame_report_mode(config_path):
+        """Older backends emit one timing line per STB group, before final saves."""
+        try:
+            with open(config_path, encoding="utf-8-sig") as stream:
+                values = [value for line in stream if (value := line.partition("#")[0].strip())]
+            # BasicSetting reads four fields, two paths per camera, then the
+            # volume limits, voxel scale, output directory and object-type list.
+            n_cam = int(values[3])
+            types = [kind.strip() for kind in values[7 + 2 * n_cam].split(",") if kind.strip()]
+            if n_cam > 0 and len(types) == 1:
+                return "legacy-single"
+        except (OSError, ValueError, IndexError):
+            pass
+        return None
+
     def _record_completed_frames(self, text, flush=False):
         """Count complete frame reports without assuming QProcess chunk boundaries."""
         combined = self._frame_log_buffer + text
@@ -1395,7 +1413,15 @@ class TrackingView(QWidget):
             self._frame_log_buffer = ""
 
         for line in lines:
-            match = re.search(r"Total time for frame\s+(\d+)\s*:", line)
+            line = line.strip()
+            if line == "OPENLPT_FRAME_REPORTING_V1":
+                self._frame_report_mode = "explicit"
+                continue
+            match = re.fullmatch(r"OPENLPT_FRAME_COMPLETE frame=(\d+)", line)
+            if match:
+                self._frame_report_mode = "explicit"
+            elif self._frame_report_mode == "legacy-single":
+                match = re.match(r"Total time for frame\s+(\d+)\s*:", line)
             if match:
                 self._completed_frame_ids.add(int(match.group(1)))
 
@@ -1415,16 +1441,17 @@ class TrackingView(QWidget):
             elapsed = time.perf_counter() - self._tracking_wall_start
 
         stopped = self._tracking_stop_requested
+        failed = exit_code != 0 or exit_status == QProcess.ExitStatus.CrashExit
         status_str = (
             "after a user stop"
             if stopped
-            else ("successfully" if exit_code == 0 else f"with exit code {exit_code}")
+            else (f"with exit code {exit_code}" if failed else "successfully")
         )
         self._append_log(f"\n[Info] Tracking finished {status_str}.\n")
 
         if elapsed is not None:
             frame_count = len(self._completed_frame_ids)
-            event = "until user stop" if stopped else "for complete run"
+            event = "until user stop" if stopped else ("until failure" if failed else "for complete run")
             self._append_log(
                 f"[Timing] End-to-end wall time {event}: "
                 f"{self._format_elapsed(elapsed)} ({elapsed:.3f} s).\n"
@@ -1434,6 +1461,8 @@ class TrackingView(QWidget):
                     f"[Timing] Completed frames: {frame_count}; effective average: "
                     f"{elapsed / frame_count:.3f} s/frame.\n"
                 )
+            elif self._frame_report_mode is None:
+                self._append_log("[Timing] Completed-frame count unavailable from this backend.\n")
             else:
                 self._append_log("[Timing] Completed frames: 0.\n")
             self._append_log(
