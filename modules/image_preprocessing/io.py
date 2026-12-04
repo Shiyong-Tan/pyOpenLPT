@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
+import os
 import re
 from typing import Callable, Literal, Sequence
 
@@ -20,6 +21,26 @@ ProgressCallback = Callable[[str, int, int, str], None]
 
 class ImagePreprocessingIOError(RuntimeError):
     """Raised for preprocessing IO planning or read failures."""
+
+
+def read_image(path):
+    """Read a camera image unchanged, including Windows paths outside the ANSI code page."""
+    if os.name != "nt" or str(path).isascii():
+        return cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    try:
+        encoded = np.fromfile(path, dtype=np.uint8)
+    except OSError:
+        return None
+    return cv2.imdecode(encoded, cv2.IMREAD_UNCHANGED) if encoded.size else None
+
+
+def write_image(path, image, params=()):
+    if os.name != "nt" or str(path).isascii():
+        return cv2.imwrite(str(path), image, params)
+    ok, encoded = cv2.imencode(Path(path).suffix, image, params)
+    if ok:
+        encoded.tofile(path)
+    return ok
 
 
 @dataclass(frozen=True)
@@ -367,7 +388,7 @@ def load_task_image(task: PlannedFrameTask) -> np.ndarray:
     Load one planned task image from TIFF or CINE input.
     """
     if task.input_kind == "tiff":
-        img = cv2.imread(str(task.source_path), cv2.IMREAD_UNCHANGED)
+        img = read_image(task.source_path)
         if img is None:
             raise ImagePreprocessingIOError(f"Failed to read TIFF image: {task.source_path}")
         return img
@@ -414,7 +435,7 @@ def compute_mean_background_from_tiff(
     total = len(selected)
 
     for current, (_, path) in enumerate(selected, start=1):
-        img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        img = read_image(path)
         if img is None:
             raise ImagePreprocessingIOError(f"Failed to read TIFF image for background: {path}")
 

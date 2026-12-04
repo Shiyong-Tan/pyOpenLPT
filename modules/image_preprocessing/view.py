@@ -22,7 +22,12 @@ from PySide6.QtCore import Qt, Signal, QObject, QThread, Slot
 from PySide6.QtGui import QPixmap, QImage, QPainter, QPen, QColor
 
 from .widgets import RangeSlider, ProcessingDialog
-from .core import imadjust_opencv, apply_processing_pipeline_with_settings
+from .io import read_image, write_image
+from .core import (
+    imadjust_opencv,
+    apply_processing_pipeline_with_settings,
+    gpu_preprocessing_available,
+)
 from gui.utils.sorting import natural_sorted_by_basename
 
 try:
@@ -33,9 +38,13 @@ except Exception as e:
     pycine = None
 
 
-def _apply_processing_pipeline_with_settings(img_data, bg_data, cam_idx, settings):
+def _apply_processing_pipeline_with_settings(
+    img_data, bg_data, cam_idx, settings, use_gpu=False
+):
     """Compatibility wrapper for GUI code."""
-    return apply_processing_pipeline_with_settings(img_data, bg_data, cam_idx, settings)
+    return apply_processing_pipeline_with_settings(
+        img_data, bg_data, cam_idx, settings, use_gpu=use_gpu
+    )
 
 
 class PreprocessWorker(QObject):
@@ -45,13 +54,22 @@ class PreprocessWorker(QObject):
     finished = Signal(dict)
     error = Signal(str)
 
-    def __init__(self, tasks, settings, process_workers, write_workers, max_pending_writes=64):
+    def __init__(
+        self,
+        tasks,
+        settings,
+        process_workers,
+        write_workers,
+        max_pending_writes=64,
+        cpu_only=False,
+    ):
         super().__init__()
         self.tasks = tasks
         self.settings = settings
         self.process_workers = max(1, int(process_workers))
         self.write_workers = max(1, int(write_workers))
         self.max_pending_writes = max(8, int(max_pending_writes))
+        self.cpu_only = bool(cpu_only)
 
         self._stop = False
         self._paused = False
@@ -64,11 +82,45 @@ class PreprocessWorker(QObject):
         done = 0
         failed = 0
         write_failed = 0
+        gpu_fallback_count = 0
+        fallback_lock = threading.Lock()
 
         try:
             cv2.setNumThreads(1)
         except Exception:
             pass
+
+        gpu_active = False
+        gpu_backgrounds = self.settings["camera_backgrounds"]
+        if not self.cpu_only:
+            available, detail = gpu_preprocessing_available()
+            if available:
+                try:
+                    import cupy as cp
+
+                    gpu_backgrounds = {
+                        cam_idx: cp.asarray(background)
+                        for cam_idx, background
+                        in self.settings["camera_backgrounds"].items()
+                    }
+                    gpu_active = True
+                    self.progress.emit(
+                        0, total, f"GPU preprocessing: {detail}"
+                    )
+                except Exception as exc:
+                    self.progress.emit(
+                        0,
+                        total,
+                        f"GPU unavailable; exact CPU fallback: {exc}",
+                    )
+            else:
+                self.progress.emit(
+                    0,
+                    total,
+                    f"GPU unavailable; exact CPU fallback: {detail}",
+                )
+        else:
+            self.progress.emit(0, total, "CPU-only preprocessing")
 
         # Split task types once
         cine_tasks = [t for t in self.tasks if t.get("is_cine", False)]
@@ -83,14 +135,36 @@ class PreprocessWorker(QObject):
             return self._stop
 
         def process_image_data(img, cam_idx):
+            nonlocal gpu_fallback_count
             if img is None:
                 return None
-            bg = self.settings["camera_backgrounds"].get(cam_idx)
-            return _apply_processing_pipeline_with_settings(img, bg, cam_idx, self.settings)
+            bg = gpu_backgrounds.get(cam_idx)
+            if gpu_active:
+                try:
+                    return _apply_processing_pipeline_with_settings(
+                        img,
+                        bg,
+                        cam_idx,
+                        self.settings,
+                        use_gpu=True,
+                    )
+                except Exception:
+                    with fallback_lock:
+                        gpu_fallback_count += 1
+                    # Correctness-first fallback: retry this frame with the
+                    # authoritative CPU pipeline instead of losing output.
+                    bg = self.settings["camera_backgrounds"].get(cam_idx)
+            return _apply_processing_pipeline_with_settings(
+                img,
+                bg,
+                cam_idx,
+                self.settings,
+                use_gpu=False,
+            )
 
         def process_file_task(task):
             src = task["src"]
-            img = cv2.imread(src, cv2.IMREAD_UNCHANGED)
+            img = read_image(src)
             if img is None:
                 return task, None, "read_failed"
             out = process_image_data(img, task["cam_idx"])
@@ -99,7 +173,7 @@ class PreprocessWorker(QObject):
             return task, out, "ok"
 
         def write_task(dst, img):
-            ok = cv2.imwrite(dst, img)
+            ok = write_image(dst, img)
             return bool(ok)
 
         def flush_one_write(pending_writes):
@@ -271,10 +345,13 @@ class PreprocessWorker(QObject):
 
         elapsed = max(time.time() - start_t, 1e-9)
         fps = done / elapsed
+        if gpu_fallback_count:
+            self.progress.emit(done, total, f"GPU preprocessing retried {gpu_fallback_count} frame(s) on CPU")
         self.finished.emit({
             "total": total,
             "processed": done,
             "failed": failed + write_failed,
+            "gpu_fallback_count": gpu_fallback_count,
             "stopped": bool(self._stop),
             "elapsed_sec": elapsed,
             "fps": fps,
@@ -458,7 +535,7 @@ class BackgroundWorker(QObject):
                 p = q + 1
 
         for i, _, path in non_cine_items:
-            img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+            img = read_image(path)
             if img is not None:
                 img_gray = self._to_gray_float32(img)
                 if img_gray is not None:
@@ -1112,6 +1189,16 @@ class ImagePreprocessingView(QWidget):
         self.denoise_check.setStyleSheet("color: white; font-weight: bold;")
         self.denoise_check.stateChanged.connect(self._on_settings_changed)
         adjust_layout.addWidget(self.denoise_check, 2, 0, 1, 3)
+
+        self.preprocess_cpu_only_check = QCheckBox("CPU only")
+        self.preprocess_cpu_only_check.setChecked(False)
+        self.preprocess_cpu_only_check.setToolTip(
+            "Disable CUDA preprocessing and run the exact CPU pipeline only."
+        )
+        self.preprocess_cpu_only_check.setStyleSheet("color: #f0b35a;")
+        adjust_layout.addWidget(
+            self.preprocess_cpu_only_check, 3, 0, 1, 3
+        )
         
         settings_layout.addWidget(adjust_group)
         
@@ -1991,6 +2078,9 @@ class ImagePreprocessingView(QWidget):
         if self.denoise_check.isChecked():
             cmd.append("--denoise")
 
+        if self.preprocess_cpu_only_check.isChecked():
+            cmd.append("--cpu-only")
+
         cmd.extend(["--workers", "0"])
 
         absolute_command = self._format_cli_command(cmd)
@@ -2154,6 +2244,7 @@ class ImagePreprocessingView(QWidget):
             process_workers=process_workers,
             write_workers=write_workers,
             max_pending_writes=64,
+            cpu_only=self.preprocess_cpu_only_check.isChecked(),
         )
         self.preprocess_worker.moveToThread(self.preprocess_thread)
 
@@ -2197,7 +2288,7 @@ class ImagePreprocessingView(QWidget):
                 print(f"Error reading frame {frame_idx} from {file_path}: {e}")
                 return None
         else:
-            return cv2.imread(path, cv2.IMREAD_UNCHANGED)
+            return read_image(path)
 
         
     def _pause_batch_processing(self, paused):
@@ -2250,6 +2341,7 @@ class ImagePreprocessingView(QWidget):
             "Batch preprocessing done: "
             f"processed={summary.get('processed', 0)}/{summary.get('total', 0)}, "
             f"failed={summary.get('failed', 0)}, "
+            f"GPU-to-CPU retries={summary.get('gpu_fallback_count', 0)}, "
             f"elapsed={summary.get('elapsed_sec', 0.0):.2f}s, "
             f"fps={summary.get('fps', 0.0):.2f}"
         )
