@@ -4,6 +4,7 @@ import matplotlib.pyplot as plt
 import os
 import sys
 import qtawesome as qta
+from gui.utils.sorting import natural_sorted_by_basename
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
     QPushButton, QGroupBox, QGridLayout, QProgressBar,
@@ -85,6 +86,8 @@ class NumericTableWidgetItem(QTableWidgetItem):
 import re
 import csv
 import numpy as np
+import tempfile
+from modules.result_paths import config_sections, config_value, configured_input, csv_has_radius, result_context
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
@@ -103,34 +106,14 @@ class TrackLoaderWorker(QObject):
 
     def run(self):
         try:
-            # Read Output Folder Path from config.txt
-            config_path = os.path.join(self.proj_dir, "config.txt")
-            output_dir = self.output_dir or os.path.join(self.proj_dir, "Results")
-            obj_type = "Tracer"
-            
-            if self.output_dir is None and os.path.exists(config_path):
-                with open(config_path, 'r') as f:
-                    lines = f.readlines()
-                    for i, line in enumerate(lines):
-                        line_stripped = line.strip()
-                        if "Output Folder Path" in line_stripped:
-                            # Next non-empty, non-comment line should be the path
-                            if i + 1 < len(lines):
-                                path_line = lines[i+1].strip()
-                                if path_line and not path_line.startswith('#'):
-                                    output_dir = path_line
-                        elif "bubble" in line_stripped.lower():
-                            obj_type = "Bubble"
-            
+            output_dir, types = result_context(self.proj_dir, self.output_dir)
+            configured_types = set(types)
+            obj_type = 'Mixed' if len(configured_types) > 1 else next(iter(configured_types), 'Tracer')
+            file_types = set()
             track_dir = os.path.join(output_dir, "ConvergeTrack")
-            if not os.path.exists(track_dir):
-                # Fallback to default location
-                fallback_dir = os.path.join(self.proj_dir, "Results", "ConvergeTrack")
-                if os.path.exists(fallback_dir):
-                    track_dir = fallback_dir
-                else:
-                    self.finished.emit({}, {}, "Tracer", {})
-                    return
+            if not os.path.isdir(track_dir):
+                self.finished.emit({}, {}, obj_type, {})
+                return
 
             def natsort_key(s):
                 return [int(text) if text.isdigit() else text.lower()
@@ -160,7 +143,8 @@ class TrackLoaderWorker(QObject):
                         offset = max_id_overall + 1
                         
                         # Detect if this is a Bubble file (has R3D column)
-                        is_bubble_file = (obj_type == "Bubble")
+                        is_bubble_file = csv_has_radius(header, obj_type == "Bubble")
+                        file_types.add('Bubble' if is_bubble_file else 'Tracer')
                         
                         for row in reader:
                             if not row: continue
@@ -230,6 +214,8 @@ class TrackLoaderWorker(QObject):
                     if local_max_id_in_file != -1:
                         max_id_overall += (local_max_id_in_file + 1)
 
+            if file_types:
+                obj_type = 'Mixed' if len(file_types) > 1 else next(iter(file_types))
             self.finished.emit(track_lengths, track_coords, obj_type, track_2d_coords)
         except Exception as e:
             self.error.emit(str(e))
@@ -279,12 +265,16 @@ class TrackingView(QWidget):
         super().__init__()
         self.settings_view = settings_view
         self.process = QProcess(self)
+        self.process.errorOccurred.connect(self._on_tracking_process_error)
         self.process.readyReadStandardOutput.connect(self._handle_stdout)
         self.process.readyReadStandardError.connect(self._handle_stderr)
         self.process.finished.connect(self._on_process_finished)
         self.log_file = None
         self._last_synced_project = None
+        self.cached_result_key = None
+        self._loading_result_key = None
         self.active_run_config_path = None
+        self.active_result_key = None
         
         # Cache for statistics
         self.cached_proj_path = None
@@ -487,7 +477,7 @@ class TrackingView(QWidget):
         
         # 2. Controls (RIGHT)
         self.ctrl_tabs = QTabWidget()
-        self.ctrl_tabs.setFixedWidth(370)
+        self.ctrl_tabs.setFixedWidth(320)
         self.ctrl_tabs.setStyleSheet("""
              QTabWidget::pane { border: 1px solid #444; background: #000000; }
              QTabBar::tab { background: #222; color: #aaa; padding: 8px; min-width: 120px; }
@@ -763,7 +753,11 @@ class TrackingView(QWidget):
         output_row = QHBoxLayout()
         self.lpt_output_path_edit = QLineEdit()
         self.lpt_output_path_edit.setPlaceholderText(
-            "Defaults to the project's Results folder"
+            "Use the output folder in config.txt"
+        )
+        self.lpt_output_path_edit.setToolTip(
+            "Tracking writes here and track statistics read from this folder. "
+            "VSC uses the output folder in the project configuration."
         )
         self.lpt_output_path_edit.setStyleSheet(
             "background-color: #1a1a1a; color: #ccc; border: 1px solid #333;"
@@ -779,12 +773,7 @@ class TrackingView(QWidget):
         output_row.addWidget(self.output_browse_btn)
         path_layout.addLayout(output_row)
 
-        self.use_vsc_cameras_cb = QCheckBox("Use VSC camera files")
-        self.use_vsc_cameras_cb.setChecked(False)
-        self.use_vsc_cameras_cb.setToolTip(
-            "Checked: use camFile_VSC. Unchecked: use the original camFile folder."
-        )
-        path_layout.addWidget(self.use_vsc_cameras_cb)
+        self.lpt_output_path_edit.editingFinished.connect(self._refresh_selected_results)
         layout.addWidget(path_group)
 
         # Execution Controls
@@ -937,15 +926,7 @@ class TrackingView(QWidget):
         if normalized == self._last_synced_project:
             return
         self._last_synced_project = normalized
-        configured = ""
-        if self.settings_view and hasattr(self.settings_view, "output_path"):
-            configured = self.settings_view.output_path.text().strip()
-        if configured:
-            if not os.path.isabs(configured):
-                configured = os.path.join(normalized, configured)
-            output_dir = os.path.normpath(configured)
-        else:
-            output_dir = os.path.join(normalized, "Results")
+        output_dir, _ = result_context(normalized)
         self.lpt_output_path_edit.setText(output_dir)
 
     def _browse_lpt_output(self):
@@ -961,13 +942,7 @@ class TrackingView(QWidget):
         )
         if dir_path:
             self.lpt_output_path_edit.setText(os.path.normpath(dir_path))
-
-    @staticmethod
-    def _natural_sort_key(name):
-        return [
-            int(part) if part.isdigit() else part.lower()
-            for part in re.split(r"(\d+)", name)
-        ]
+            self._refresh_selected_results()
 
     @staticmethod
     def _path_for_runtime_config(path, proj_dir):
@@ -983,107 +958,39 @@ class TrackingView(QWidget):
         if not os.path.isfile(source_path):
             raise FileNotFoundError(f"Master config file not found: {source_path}")
 
-        output_dir = self.lpt_output_path_edit.text().strip()
-        if not output_dir:
-            output_dir = os.path.join(proj_dir, "Results")
-        if not os.path.isabs(output_dir):
-            output_dir = os.path.join(proj_dir, output_dir)
-        output_dir = os.path.normpath(output_dir)
-        os.makedirs(output_dir, exist_ok=True)
-        self.lpt_output_path_edit.setText(output_dir)
-
-        use_vsc = self.use_vsc_cameras_cb.isChecked()
-        camera_folder_name = "camFile_VSC" if use_vsc else "camFile"
-        camera_dir = os.path.join(proj_dir, camera_folder_name)
-        if not os.path.isdir(camera_dir):
-            raise FileNotFoundError(f"Camera folder not found: {camera_dir}")
-
-        prefix = "vsc_cam" if use_vsc else "cam"
-        camera_files = [
-            name for name in os.listdir(camera_dir)
-            if name.lower().endswith(".txt")
-            and name.lower().startswith(prefix)
-        ]
-        camera_files.sort(key=self._natural_sort_key)
-
-        with open(source_path, "r", encoding="utf-8") as source:
+        output_dir, _ = result_context(proj_dir, self.lpt_output_path_edit.text().strip())
+        with open(source_path, encoding="utf-8-sig", newline="") as source:
             lines = source.readlines()
-
-        n_cam = None
-        for index, line in enumerate(lines):
-            if "# Number of Cameras" not in line:
-                continue
-            for value_line in lines[index + 1:]:
-                stripped = value_line.strip()
-                if stripped and not stripped.startswith("#"):
-                    n_cam = int(stripped.split(",")[0])
-                    break
-            break
-        if n_cam is None:
-            raise ValueError("Could not read '# Number of Cameras' from config.txt")
-        if len(camera_files) != n_cam:
-            raise ValueError(
-                f"Expected {n_cam} camera files in {camera_folder_name}, "
-                f"found {len(camera_files)}"
-            )
-
-        camera_header = next(
-            (i for i, line in enumerate(lines) if "# Camera File Path" in line),
-            None,
-        )
-        output_header = next(
-            (i for i, line in enumerate(lines) if "# Output Folder Path" in line),
-            None,
-        )
-        if camera_header is None or output_header is None:
-            raise ValueError("config.txt is missing the camera or output section")
-
-        camera_end = next(
-            (
-                i for i in range(camera_header + 1, len(lines))
-                if lines[i].lstrip().startswith("#")
-            ),
-            len(lines),
-        )
-        old_camera_lines = [
-            line.strip() for line in lines[camera_header + 1:camera_end]
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
-        intensities = []
-        for line in old_camera_lines:
-            parts = [part.strip() for part in line.split(",")]
-            intensities.append(
-                parts[1] if len(parts) > 1 and parts[1] else "255"
-            )
-        while len(intensities) < n_cam:
-            intensities.append("255")
-
-        lines[camera_header + 1:camera_end] = [
-            f"{camera_folder_name}/{name},{intensities[index]}\n"
-            for index, name in enumerate(camera_files)
-        ]
-
-        output_header = next(
-            i for i, line in enumerate(lines) if "# Output Folder Path" in line
-        )
-        output_value = next(
-            (
-                i for i in range(output_header + 1, len(lines))
-                if lines[i].strip() and not lines[i].lstrip().startswith("#")
-            ),
-            None,
-        )
-        if output_value is None:
-            raise ValueError("config.txt has no output-folder value")
-        lines[output_value] = (
-            self._path_for_runtime_config(output_dir, proj_dir) + "\n"
-        )
-
-        runtime_path = os.path.join(proj_dir, ".openlpt_runtime_config.txt")
-        with open(runtime_path, "w", encoding="utf-8", newline="") as target:
+        section = config_sections(lines)
+        if len(section.get("output", [])) != 1:
+            raise ValueError("Expected one configured output directory")
+        row = section["output"][0]
+        line = lines[row]
+        old = config_value(line)
+        if not old:
+            raise ValueError("Missing configured output directory")
+        os.makedirs(output_dir, exist_ok=True)
+        if os.path.normcase(configured_input(proj_dir, old)) == os.path.normcase(output_dir):
+            return source_path, output_dir
+        lines[row] = line.replace(old, self._path_for_runtime_config(output_dir, proj_dir), 1)
+        # Keep the copy beside the master so all native relative inputs resolve identically.
+        with tempfile.NamedTemporaryFile(mode="w", dir=proj_dir, prefix=".openlpt_runtime_",
+                                         suffix=".txt", delete=False, encoding="utf-8", newline="") as target:
             target.writelines(lines)
-        self.active_run_config_path = runtime_path
-        return runtime_path, output_dir, camera_folder_name
+        self.active_run_config_path = target.name
+        self.lpt_output_path_edit.setText(output_dir)
+        return target.name, output_dir
+
+    def _discard_runtime_config(self):
+        path = self.active_run_config_path
+        if path:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                self._append_log(f"Could not remove runtime config {path}: {error}\n")
+        self.active_run_config_path = None
 
     def _run_tracking(self):
         """Execute OpenLPT.exe with pre-run checks."""
@@ -1093,9 +1000,7 @@ class TrackingView(QWidget):
             return
 
         try:
-            config_path, output_dir, camera_source = (
-                self._prepare_lpt_run_config(proj_dir)
-            )
+            config_path, output_dir = self._prepare_lpt_run_config(proj_dir)
         except Exception as exc:
             self._append_log(f"[Error] Could not prepare LPT run: {exc}\n")
             QMessageBox.warning(self, "Invalid LPT Run Settings", str(exc))
@@ -1104,6 +1009,7 @@ class TrackingView(QWidget):
         # 1. Routine Checks
         passed, error_msg = self._check_project_files(proj_dir, config_path)
         if not passed:
+            self._discard_runtime_config()
             self.log_text.clear()
             self.vis_tabs.setCurrentWidget(self.log_text)
             self._append_log(f"[Error] Pre-run check failed:\n{error_msg}\n")
@@ -1136,17 +1042,14 @@ class TrackingView(QWidget):
             else:
                  self._append_log(f"[Info] Running: {exe_path} {config_path}\n")
             self._append_log(f"[Info] Logging to: {log_path}\n\n")
-            self._append_log(f"[Info] Camera source: {camera_source}\n")
             self._append_log(f"[Info] Output folder: {output_dir}\n")
-            self._append_log(
-                f"[Info] Original config preserved: "
-                f"{os.path.join(proj_dir, 'config.txt')}\n\n"
-            )
         except Exception as e:
+            self._discard_runtime_config()
             self._append_log(f"[Error] Failed to create log file: {e}\n")
             return
 
         # Start process
+        self.active_result_key = self._selected_result_context()
         self._busy_begin('run_tracking', 'Running tracking')
         self.run_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
@@ -1159,102 +1062,27 @@ class TrackingView(QWidget):
 
     def _check_project_files(self, proj_dir, config_path=None):
         """Verify existence of mandatory files/folders by parsing config.txt."""
-        errors = []
-        
-        config_path = config_path or os.path.join(proj_dir, "config.txt")
-        
-        # Check config.txt
-        if not os.path.exists(config_path):
-            errors.append("- Master config file (config.txt) is missing.")
-            return False, "\n".join(errors)
-        
-        # Parse config.txt for paths
-        camera_paths = []
-        image_paths = []
-        sub_config_path = None
-        
-        current_section = None
-        
-        with open(config_path, 'r') as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                
-                # Detect section headers
-                if '# Camera File Path' in line:
-                    current_section = 'camera'
-                    continue
-                elif '# Image File Path' in line:
-                    current_section = 'image'
-                    continue
-                elif '# STB Config Files' in line:
-                    current_section = 'stb_config'
-                    continue
-                elif line.startswith('#'):
-                    current_section = None  # Other section
-                    continue
-                
-                # Parse content lines
-                if current_section == 'camera':
-                    parts = line.split(',')
-                    if parts:
-                        cam_path = parts[0].strip()
-                        if cam_path.endswith('.txt'):
-                            if not os.path.isabs(cam_path):
-                                cam_path = os.path.normpath(os.path.join(proj_dir, cam_path))
-                            camera_paths.append(cam_path)
-                
-                elif current_section == 'image':
-                    img_path = line.strip()
-                    if img_path.endswith('.txt'):
-                        if not os.path.isabs(img_path):
-                            img_path = os.path.normpath(os.path.join(proj_dir, img_path))
-                        image_paths.append(img_path)
-                
-                elif current_section == 'stb_config':
-                    cfg_path = line.strip()
-                    if cfg_path.endswith('.txt'):
-                        if not os.path.isabs(cfg_path):
-                            cfg_path = os.path.normpath(os.path.join(proj_dir, cfg_path))
-                        sub_config_path = cfg_path
-        
-        # Check camera files
-        if not camera_paths:
-            errors.append("- No camera file paths found in config.txt (# Camera File Path section).")
-        else:
-            missing_cams = [p for p in camera_paths if not os.path.exists(p)]
-            if missing_cams:
-                for p in missing_cams[:3]:  # Show first 3
-                    errors.append(f"- Camera file not found: {p}")
-                if len(missing_cams) > 3:
-                    errors.append(f"  ... and {len(missing_cams) - 3} more missing camera files.")
-        
-        # Check image list files
-        if not image_paths:
-            errors.append("- No image file paths found in config.txt (# Image File Path section).")
-        else:
-            missing_imgs = [p for p in image_paths if not os.path.exists(p)]
-            if missing_imgs:
-                for p in missing_imgs[:3]:  # Show first 3
-                    errors.append(f"- Image list file not found: {p}")
-                if len(missing_imgs) > 3:
-                    errors.append(f"  ... and {len(missing_imgs) - 3} more missing image list files.")
-        
-        # Check sub-config (from config.txt or settings)
-        if sub_config_path:
-            if not os.path.exists(sub_config_path):
-                errors.append(f"- STB config file not found: {sub_config_path}")
-        elif self.settings_view:
-            obj_type = self.settings_view.obj_type_combo.currentText()
-            sub_config = f"{obj_type.lower()}Config.txt"
-            fallback_path = os.path.join(proj_dir, sub_config)
-            if not os.path.exists(fallback_path):
-                errors.append(f"- Sub-configuration file ({sub_config}) is missing. Please save configuration again.")
-
-        if errors:
-            return False, "\n".join(errors)
-        return True, ""
+        path = config_path or os.path.join(proj_dir, "config.txt")
+        try:
+            with open(path, encoding="utf-8-sig") as stream:
+                lines = stream.readlines()
+            sections = config_sections(lines)
+            count = int(config_value(lines[sections["count"][0]]))
+            if count < 1 or len(sections["cameras"]) != count or len(sections["images"]) != count:
+                return False, "Expected one calibration and image list for each camera."
+            if not sections.get("configs"):
+                return False, "No object configurations were specified."
+            for section in ("cameras", "images", "configs"):
+                for row in sections[section]:
+                    value = config_value(lines[row])
+                    if section == "cameras":
+                        value = value.partition(",")[0].strip()
+                    filename = configured_input(proj_dir, value)
+                    if not os.path.isfile(filename):
+                        return False, f"Configured {section} file not found: {filename}"
+            return True, ""
+        except (OSError, ValueError, KeyError, IndexError) as error:
+            return False, f"Cannot verify the tracking configuration: {error}"
 
     def _stop_tracking(self):
         if self.process.state() != QProcess.ProcessState.NotRunning:
@@ -1576,7 +1404,18 @@ class TrackingView(QWidget):
             self.log_file.write(text)
             self.log_file.flush()
 
+    def _on_tracking_process_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self._on_process_finished(-1, QProcess.ExitStatus.CrashExit)
+
     def _on_process_finished(self, exit_code, exit_status):
+        self._discard_runtime_config()
+        if self.active_result_key is not None:
+            if self.cached_result_key == self.active_result_key:
+                self.cached_result_key = None
+            if self.is_loading and self._loading_result_key == self.active_result_key:
+                self._loading_result_key = None
+            self.active_result_key = None
         self.run_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         
@@ -1588,6 +1427,15 @@ class TrackingView(QWidget):
         self.log_text.append(f"\n[Info] Tracking finished {status_str}.")
         self._busy_end('run_tracking')
 
+    def _selected_result_context(self):
+        project = os.path.abspath(self.proj_path_edit.text())
+        output, types = result_context(project, self.lpt_output_path_edit.text().strip())
+        return project, output, types
+
+    def _refresh_selected_results(self):
+        if self.cached_result_key is not None and self.cached_result_key != self._selected_result_context():
+            self._load_track_statistics()
+
     def _load_track_statistics(self, force=False):
         """Initialize background loading of tracks with caching."""
         if self.is_loading:
@@ -1597,55 +1445,15 @@ class TrackingView(QWidget):
         if not proj_dir or not os.path.exists(proj_dir):
             return
 
-        # Use cache if already loaded for this project and not forced
-        if not force and self.cached_proj_path == proj_dir and self.cached_lengths:
+        key = self._selected_result_context()
+        if not force and self.cached_result_key == key and self.cached_lengths is not None:
             self._display_statistics(self.cached_lengths, self.cached_coords)
-            # Ensure table and initial selection are populated if they were missing (e.g. after VSC)
-            if self.track_table.rowCount() == 0:
+            if self.track_table.rowCount() == 0 and self.cached_lengths:
                 self._populate_track_table(self.cached_lengths)
                 self._update_active_selection()
             return
-
-        # If data is different or forced, we need to clear and reload
-        if self.cached_proj_path != proj_dir:
-            self.ui_updated = False
-
-        # Prefer the output selected for the LPT run. If none was selected,
-        # retain the legacy config.txt lookup.
-        selected_output = self.lpt_output_path_edit.text().strip()
-        output_dir = selected_output or os.path.join(proj_dir, "Results")
-        if output_dir and not os.path.isabs(output_dir):
-            output_dir = os.path.normpath(os.path.join(proj_dir, output_dir))
-
-        config_path = os.path.join(proj_dir, "config.txt")
-        
-        if not selected_output and os.path.exists(config_path):
-            with open(config_path, 'r') as f:
-                lines = f.readlines()
-                for i, line in enumerate(lines):
-                    if "Output Folder Path" in line:
-                        if i + 1 < len(lines):
-                            path_line = lines[i+1].strip()
-                            if path_line and not path_line.startswith('#'):
-                                if os.path.isabs(path_line):
-                                    output_dir = path_line
-                                else:
-                                    output_dir = os.path.normpath(os.path.join(proj_dir, path_line))
-                                break
-        
-        track_dir = os.path.join(output_dir, "ConvergeTrack")
-        if not os.path.exists(track_dir):
-            # Fallback to default location
-            fallback_dir = os.path.join(proj_dir, "Results", "ConvergeTrack")
-            if os.path.exists(fallback_dir):
-                track_dir = fallback_dir
-            else:
-                self.total_tracks_label.setText("Total Tracks: 0")
-                self.avg_len_label.setText("Avg Track Length: 0.00")
-                self.cached_proj_path = proj_dir
-                self.cached_lengths = None
-                return
-
+        self.ui_updated = False
+        self._loading_result_key = key
         self.is_loading = True
         self._busy_begin('load_tracks', 'Loading tracks')
 
@@ -1659,14 +1467,7 @@ class TrackingView(QWidget):
 
         # Setup Thread and Worker
         self.loader_thread = QThread()
-        selected_output = self.lpt_output_path_edit.text().strip()
-        if selected_output and not os.path.isabs(selected_output):
-            selected_output = os.path.normpath(
-                os.path.join(proj_dir, selected_output)
-            )
-        self.loader_worker = TrackLoaderWorker(
-            proj_dir, selected_output or None
-        )
+        self.loader_worker = TrackLoaderWorker(proj_dir, key[1])
         self.loader_worker.moveToThread(self.loader_thread)
 
         self.loader_thread.started.connect(self.loader_worker.run)
@@ -1687,6 +1488,15 @@ class TrackingView(QWidget):
         """Update cache and UI with loaded statistics."""
         self.is_loading = False
         
+        if self._loading_result_key != self._selected_result_context():
+            if getattr(self, "loading_dialog", None):
+                self.loading_dialog.close()
+                self.loading_dialog = None
+            self._busy_end('load_tracks')
+            QTimer.singleShot(0, lambda: self._load_track_statistics(force=True))
+            return
+        self.cached_result_key = self._loading_result_key
+        self.cached_obj_type = obj_type or "Tracer"
         if self.vsc_active:
             self.cached_proj_path = self.proj_path_edit.text()
             self.cached_lengths = track_lengths
@@ -1694,6 +1504,9 @@ class TrackingView(QWidget):
             self.cached_2d_coords = track_2d_coords
             # DO discover cameras even if VSC is active to ensure image paths are ready
             self._discover_cameras()
+            if getattr(self, "loading_dialog", None):
+                self.loading_dialog.close()
+                self.loading_dialog = None
             self._busy_end('load_tracks')
             return
             
@@ -1838,8 +1651,12 @@ class TrackingView(QWidget):
     def _on_loader_error(self, error_msg):
         """Handle errors during track loading."""
         self.is_loading = False
-        if hasattr(self, 'loading_dialog'):
+        if getattr(self, 'loading_dialog', None):
             self.loading_dialog.close()
+        if self._loading_result_key != self._selected_result_context():
+            self._busy_end('load_tracks')
+            QTimer.singleShot(0, lambda: self._load_track_statistics(force=True))
+            return
         QMessageBox.critical(self, "Loading Error", f"Failed to load track data:\n{error_msg}")
         self._busy_end('load_tracks')
 
@@ -1879,10 +1696,10 @@ class TrackingView(QWidget):
         if not image_name_files and proj_path:
             img_file_path = os.path.join(proj_path, "imgFile")
             if os.path.exists(img_file_path):
-                 cam_dirs = sorted([d for d in os.listdir(img_file_path) if d.startswith("cam") and os.path.isdir(os.path.join(img_file_path, d))])
-                 # Construct mock paths for consistency
-                 for d in cam_dirs:
-                     image_name_files.append(os.path.join(img_file_path, f"{d}ImageNames.txt"))
+                cam_dirs = natural_sorted_by_basename([d for d in os.listdir(img_file_path) if d.startswith("cam") and os.path.isdir(os.path.join(img_file_path, d))])
+                # Construct mock paths for consistency
+                for d in cam_dirs:
+                    image_name_files.append(os.path.join(img_file_path, f"{d}ImageNames.txt"))
         
         self.num_cameras = len(image_name_files)
         if self.num_cameras == 0:
@@ -1950,8 +1767,8 @@ class TrackingView(QWidget):
                     folder_path = os.path.join(parent, folder_name)
                     if os.path.isdir(folder_path):
                         # Scan folder
-                         imgs = sorted([f for f in os.listdir(folder_path) if f.lower().endswith(('.tif', '.png', '.jpg'))])
-                         self.cam_image_paths[cam_key] = [os.path.join(folder_path, img) for img in imgs]
+                        imgs = natural_sorted_by_basename([f for f in os.listdir(folder_path) if f.lower().endswith(('.tif', '.png', '.jpg'))])
+                        self.cam_image_paths[cam_key] = [os.path.join(folder_path, img) for img in imgs]
 
             # Create Checkbox
             self.cam_name_to_idx[cam_key] = i
