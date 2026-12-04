@@ -69,32 +69,40 @@ int run_openlpt(const std::string &config_path) {
     // Create STB objects
     std::vector<STB> stb_objects;
     stb_objects.reserve(basic_settings._object_types.size());
+    BasicSetting object_settings = basic_settings;
+    fs::path resume_dir = fs::path(basic_settings._load_track_path).lexically_normal();
+    if (resume_dir.has_relative_path() && !resume_dir.has_filename())
+      resume_dir = resume_dir.parent_path();
+    const bool exact_resume = basic_settings._load_track &&
+                              fs::exists(resume_dir / "CheckpointComplete.txt");
     for (size_t i = 0; i < basic_settings._object_types.size(); ++i) {
       const std::string &type = basic_settings._object_types[i];
       const std::string &obj_config_path =
           basic_settings._object_config_paths[i];
-      stb_objects.emplace_back(STB(basic_settings, type, obj_config_path));
-    }
-
-    // load previous tracks if needed
-    if (basic_settings._load_track) {
-      for (size_t i = 0; i < basic_settings._object_types.size(); ++i) {
-        std::string load_path = basic_settings._load_track_path;
-        if (basic_settings._object_types.size() > 1) {
-          const fs::path requested(load_path);
-          const fs::path object_root =
-              requested.parent_path().parent_path() /
-              ("object_" + std::to_string(i));
-          load_path = (object_root / requested.filename()).string();
+      if (basic_settings._load_track) {
+        fs::path object_dir = resume_dir;
+        if (basic_settings._object_types.size() > 1 &&
+            (exact_resume || resume_dir.parent_path().filename() == "object_0")) {
+          object_dir = resume_dir.parent_path().parent_path() /
+                       ("object_" + std::to_string(i)) / resume_dir.filename();
         }
-        stb_objects[i].loadTracksAll(load_path,
-                                     basic_settings._load_track_frame);
+        if (exact_resume && !fs::exists(object_dir / "CheckpointComplete.txt")) {
+          THROW_FATAL_CTX(ErrorCode::IOfailure, "Incomplete object checkpoint:",
+                          object_dir.string());
+        }
+        object_settings._load_track_path = object_dir.string();
+      }
+      // Bubble configuration restores its reference image during construction.
+      auto &stb = stb_objects.emplace_back(object_settings, type, obj_config_path);
+      if (basic_settings._load_track) {
+        stb.loadTracksAll(object_settings._load_track_path,
+                          basic_settings._load_track_frame);
         std::cout << "Load previous tracks at frame "
                   << basic_settings._load_track_frame << "\n";
         std::cout << "  Active short tracks: "
-                  << stb_objects[i]._short_track_active.size() << "\n";
+                  << stb._short_track_active.size() << "\n";
         std::cout << "  Active long tracks: "
-                  << stb_objects[i]._long_track_active.size() << "\n\n";
+                  << stb._long_track_active.size() << "\n\n";
       }
     }
 

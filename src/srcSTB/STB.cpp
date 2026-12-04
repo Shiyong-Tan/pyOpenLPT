@@ -1231,6 +1231,7 @@ void STB::loadTracks(const std::string &file, std::deque<Track> &tracks) {
 }
 
 void STB::loadTracksAll(std::string const &folder, int frame) {
+  const fs::path checkpoint_dir(folder);
   const std::string s = std::to_string(frame);
 
   struct Item {
@@ -1242,7 +1243,7 @@ void STB::loadTracksAll(std::string const &folder, int frame) {
   };
 
   for (auto &it : items) {
-    const std::string path = folder + it.prefix + s + ".csv";
+    const std::string path = (checkpoint_dir / (it.prefix + s + ".csv")).string();
 
     // Just a probe to check existence/openability; rest of logic unchanged.
     std::ifstream probe(path);
@@ -1255,7 +1256,6 @@ void STB::loadTracksAll(std::string const &folder, int frame) {
                it.dst); // dst has _long_track_active and _short_track_active
   }
 
-  const std::filesystem::path checkpoint_dir(folder);
   if (std::filesystem::exists(checkpoint_dir / "CheckpointComplete.txt")) {
     const std::string inactive_path =
         (checkpoint_dir /
