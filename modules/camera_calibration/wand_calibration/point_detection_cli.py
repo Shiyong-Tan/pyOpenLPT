@@ -27,16 +27,18 @@ import re
 import argparse
 from pathlib import Path
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from gui.utils.sorting import natural_sorted_by_basename
 
 try:
     # Normal package import (python -m ...).
-    from .wand_calibrator import WandCalibrator
+    from .wand_calibrator import WandCalibrator, detection_resume_path
 except ImportError:  # pragma: no cover - fallback when run as a loose script.
     _REPO_ROOT = Path(__file__).resolve().parents[3]
     if str(_REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(_REPO_ROOT))
-    from modules.camera_calibration.wand_calibration.wand_calibrator import WandCalibrator
+    from modules.camera_calibration.wand_calibration.wand_calibrator import WandCalibrator, detection_resume_path
 
 
 IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')
@@ -116,6 +118,12 @@ def run_process_all(image_paths_dict, wand_type, min_radius, max_radius,
     """Run `detect_wand_points_generator` to completion (writes the CSV via
     autosave). Returns the WandCalibrator instance."""
     calib = WandCalibrator()
+    if resume:
+        if not output_csv:
+            raise ValueError("Resume requires an output CSV path.")
+        ok, message = calib.load_wand_data_from_csv(detection_resume_path(output_csv))
+        if not ok:
+            raise ValueError(message)
     gen = calib.detect_wand_points_generator(
         image_paths_dict, wand_type, float(min_radius), float(max_radius),
         float(sensitivity), autosave_path=output_csv, resume=resume,
@@ -173,11 +181,15 @@ def main(argv=None):
     def _progress(cur, total):
         print(f"  processing... {cur}/{total} frames", end="\r", flush=True)
 
-    run_process_all(
-        image_paths, args.wand_type, args.min_radius, args.max_radius,
-        args.sensitivity, args.detect_mode, output_csv=out_csv,
-        resume=args.resume, progress_cb=_progress,
-    )
+    try:
+        run_process_all(
+            image_paths, args.wand_type, args.min_radius, args.max_radius,
+            args.sensitivity, args.detect_mode, output_csv=out_csv,
+            resume=args.resume, progress_cb=_progress,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"Detection failed: {exc}")
+        return 1
     print()
     print(f"Done. Detection results written to: {out_csv}")
     return 0

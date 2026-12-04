@@ -10,6 +10,59 @@ import multiprocessing
 import os
 
 
+import tempfile
+import csv
+
+WAND_CSV_HEADER = ["Frame", "Camera", "Status", "PointIdx", "X", "Y", "Radius", "Metric"]
+WAND_ENDPOINTS = ("Filtered_Small", "Filtered_Large")
+
+
+def _radius_windows(small, large):
+    """Use identical acceptance bands for detection, refinement and CSV recovery."""
+    windows = []
+    for mean, spread in (small, large):
+        width = max(3.0 * max(spread, 0.5), 0.05 * mean)
+        if not np.isfinite(mean) or not np.isfinite(width) or mean <= 0:
+            return None
+        windows.append((mean - width, mean + width))
+    return windows if windows[0][1] < windows[1][0] else None
+
+
+def _modes_without_low_score_clutter(frames, cam):
+    """Estimate radii from confident pairs when extra circles obscure both peaks."""
+    pairs = []
+    discarded_clutter = False
+    for frame in frames:
+        points = sorted(frame.get(cam, ()), key=lambda p: p[3], reverse=True)
+        if len(points) < 2 or np.array_equal(points[0][:2], points[1][:2]):
+            continue
+        if len(points) > 2:
+            if points[2][3] >= points[1][3]:
+                continue
+            discarded_clutter = True
+        pairs.append(sorted((points[0][2], points[1][2])))
+    if not discarded_clutter or len(pairs) < 5:
+        return None
+    small, large = np.asarray(pairs).T
+    small_stats, large_stats = (small.mean(), small.std()), (large.mean(), large.std())
+    if _radius_windows(small_stats, large_stats) is not None:
+        return {'s': small_stats, 'l': large_stats}
+    return None
+
+
+def wand_checkpoint_path(output):
+    path = Path(output)
+    return path.with_name(path.name + ".partial")
+
+
+def detection_resume_path(output):
+    path = Path(output)
+    partial = wand_checkpoint_path(path)
+    if partial.exists() and (not path.exists() or partial.stat().st_mtime_ns >= path.stat().st_mtime_ns):
+        return partial
+    return path
+
+
 # --- Robust Detection Constants ---
 RANSAC_THRESH = 3.0
 RANSAC_ITERS = 500
@@ -305,7 +358,7 @@ class WandDetectionWorker(QThread):
         try:
             # If resuming, load data first (in background thread to avoid UI freeze)
             if self.resume_flag and self.autosave_path:
-                success, msg = self.calibrator.load_wand_data_from_csv(self.autosave_path)
+                success, msg = self.calibrator.load_wand_data_from_csv(detection_resume_path(self.autosave_path))
                 if not success:
                     self.finished_signal.emit(False, f"Failed to load resume data: {msg}")
                     return
@@ -331,7 +384,7 @@ class WandDetectionWorker(QThread):
                 # Check Stop
                 if self._is_stopped:
                     if self.autosave_path:
-                        self.calibrator.export_wand_data(self.autosave_path)
+                        self.calibrator._save_detection_checkpoint(self.autosave_path)
                     self.finished_signal.emit(False, "Stopped by user (Data Saved).")
                     return
                 
@@ -422,6 +475,8 @@ class CalibrationWorker(QThread):
 class WandCalibrator:
     def __init__(self):
         self.cameras = {} # {cam_idx: {'images': [paths], 'params': CameraParams_Object}}
+        self.wand_data_raw = {}
+        self.wand_data_filtered = {}
         self.wand_points = {} # {frame_idx: {cam_idx: np.array([[x1,y1,r1],[x2,y2,r2]])}}
         self.wand_points_filtered = None  # Filtered data for calibration (if user cleaned data)
         self.wand_length = 500.0 # mm default
@@ -741,7 +796,7 @@ class WandCalibrator:
                         executor.shutdown(wait=False, cancel_futures=True)
                         # Autosave before exit
                         if autosave_path:
-                            self.export_wand_data(autosave_path)
+                            self._save_detection_checkpoint(autosave_path)
                         yield len(self.wand_data_raw), num_frames # Final yield
                         return # Exit generator early
                     
@@ -767,15 +822,43 @@ class WandCalibrator:
                     # Autosave logic (Main Thread - Safe)
                     if autosave_path and tasks_done % autosave_interval == 0:
                         print(f"Autosaving at {tasks_done} tasks...")
-                        self.export_wand_data(autosave_path)
+                        self._save_detection_checkpoint(autosave_path)
             
         # Ensure we yield final 100% and autosave
         yield num_frames, num_frames
         if autosave_path:
-            self.export_wand_data(autosave_path)
+            self._save_detection_checkpoint(autosave_path)
             
         print("Raw detection done. Calculating stats...")
         
+        self._filter_wand_candidates(cam_indices, num_frames)
+        if not self.wand_data_filtered:
+            message = "No complete Small/Large pairs with separate radius bands."
+            if autosave_path:
+                message += f" Raw detections: {wand_checkpoint_path(autosave_path)}"
+            raise ValueError(message)
+        if autosave_path:
+            ok, message = self.export_wand_data(autosave_path)
+            if not ok:
+                raise OSError(message)
+            wand_checkpoint_path(autosave_path).unlink(missing_ok=True)
+
+    def _separate_camera_stats(self, stats, *, allow_clutter_recovery=False):
+        """Require nonoverlapping acceptance bands before assigning identities."""
+        for camera, modes in stats.items():
+            if _radius_windows(modes['s'], modes['l']) is not None:
+                continue
+            recovered = (_modes_without_low_score_clutter(self.wand_data_raw.values(), camera)
+                         if allow_clutter_recovery else None)
+            if recovered is None:
+                self.wand_points.clear()
+                self.wand_data_filtered.clear()
+                raise ValueError(f"Camera {camera} has overlapping Small/Large radius bands.")
+            modes.update(recovered)
+
+    def _filter_wand_candidates(self, cam_indices, num_frames):
+        self.wand_data_filtered = {}
+        self.wand_points = {}
         # 3. Phase 2: Per-Camera Stats (Dual Radius)
         cam_stats = {} # {c_idx: {'s': (mean, std), 'l': (mean, std)}}
         
@@ -820,6 +903,7 @@ class WandCalibrator:
             print(f"Cam {c_idx} Final Stats: Small(m={mean_s:.1f}, s={std_s:.1f}), Large(m={mean_l:.1f}, s={std_l:.1f})")
             cam_stats[c_idx] = {'s': (mean_s, std_s), 'l': (mean_l, std_l)}
 
+        self._separate_camera_stats(cam_stats, allow_clutter_recovery=True)
         if not cam_stats:
             print("No valid stats for any camera.")
             return
@@ -935,6 +1019,7 @@ class WandCalibrator:
                     cam_stats_refined[c_idx] = {'s': (mean_s, std_s), 'l': (mean_l, std_l)}
                     print(f"  Cam {c_idx} Refined: Small(m={mean_s:.1f}, s={std_s:.1f}), Large(m={mean_l:.1f}, s={std_l:.1f})")
             
+            self._separate_camera_stats(cam_stats_refined)
             # Re-filter RAW data using refined stats
             if len(cam_stats_refined) == len(cam_indices):
                 self.wand_data_filtered = {}
@@ -987,130 +1072,144 @@ class WandCalibrator:
                 
                 print(f"Pass 2 Done. Valid Frames: {len(self.wand_data_filtered)} / {num_frames}")
         
-        # Final Save with Filtered Data
-        if autosave_path:
-            self.export_wand_data(autosave_path)
-            
         print(f"Refinement Done. Valid Frames: {len(self.wand_data_filtered)} / {num_frames}")
 
+    def _save_detection_checkpoint(self, output):
+        ok, message = self.export_wand_data(wand_checkpoint_path(output), raw_only=True)
+        if not ok:
+            raise OSError(message)
+
+    def recover_raw_wand_pairs(self):
+        """Recover only complete views with one candidate per separated radius class."""
+        if self.wand_data_filtered:
+            return False, "This CSV already contains filtered observations."
+        cameras = sorted({c for frame in self.wand_data_raw.values() for c in frame})
+        if len(cameras) < 2:
+            return False, "At least two cameras are required to recover a wand observation."
+        bands = {}
+        for cam in cameras:
+            radii = [p[2] for frame in self.wand_data_raw.values() for p in frame.get(cam, [])]
+            peaks = self._filter_radius_histogram_peaks(radii, cam)
+            if peaks is None:
+                return False, f"Camera {cam} has no two distinct measured radius peaks."
+            windows = _radius_windows(*peaks)
+            if windows is None:
+                return False, f"Camera {cam} has ambiguous Small/Large radius bands."
+            bands[cam] = windows
+
+        recovered = {}
+        for fid, frame in self.wand_data_raw.items():
+            observations = {}
+            for cam in cameras:
+                candidates = frame.get(cam, [])
+                if len(candidates) != 2 or np.array_equal(candidates[0][:2], candidates[1][:2]):
+                    break
+                pair = []
+                for idx, (low, high) in enumerate(bands[cam]):
+                    matches = [p for p in candidates if low < p[2] < high]
+                    if len(matches) != 1:
+                        break
+                    pair.append([*matches[0], WAND_ENDPOINTS[idx], idx])
+                if len(pair) != 2:
+                    break
+                observations[cam] = pair
+            if len(observations) == len(cameras):
+                recovered[fid] = observations
+        if not recovered:
+            return False, "No frame has unambiguous Small/Large observations in every camera."
+        self.wand_points = recovered
+        self.wand_data_filtered = recovered.copy()
+        return True, f"Recovered {len(recovered)} complete frames from raw detections."
+
     def load_wand_data_from_csv(self, file_path):
-        """Load raw data from CSV to resume processing."""
-        import csv
-        
-        # Reset all state
-        self.wand_data_raw = {}
-        self.wand_data_filtered = {}
-        self.wand_points = {}
-        self.wand_points_filtered = None # Reset filtered set
+        """Read raw detections for resume and explicitly labelled pairs for calibration."""
+        raw, roles = {}, {}
+        try:
+            with open(file_path, newline="", encoding="utf-8-sig") as stream:
+                reader = csv.DictReader(stream)
+                aliases = {"cam_id": "camera", "pt_idx": "pointidx"}
+                names = [name.strip().lower() for name in (reader.fieldnames or [])]
+                reader.fieldnames = [aliases.get(name, name) for name in names]
+                required = {"frame", "camera", "status", "pointidx", "x", "y", "radius"}
+                if not required.issubset(reader.fieldnames):
+                    raise ValueError("Expected columns " + ", ".join(WAND_CSV_HEADER))
+                for row in reader:
+                    status = row["status"].strip()
+                    if status != "Raw" and status not in WAND_ENDPOINTS:
+                        raise ValueError(f"Unknown endpoint status {status!r} on line {reader.line_num}.")
+                    fid, cam = int(row["frame"]), int(row["camera"])
+                    point = [float(row[k]) for k in ("x", "y", "radius")]
+                    point.append(float(row.get("metric", 0)))
+                    if not np.isfinite(point).all():
+                        raise ValueError(f"Non-finite wand measurement on line {reader.line_num}.")
+                    if status == "Raw":
+                        raw.setdefault(fid, {}).setdefault(cam, []).append(point)
+                        continue
+                    by_role = roles.setdefault(fid, {}).setdefault(cam, {})
+                    if status in by_role and point != by_role[status][:4]:
+                        raise ValueError(f"Conflicting {status} entries for frame {fid}, camera {cam}.")
+                    by_role[status] = [*point, status, WAND_ENDPOINTS.index(status)]
+        except (OSError, UnicodeError, csv.Error, KeyError, TypeError, ValueError, AttributeError) as error:
+            return False, str(error)
+
+        labelled = {f: {c: [r[k] for k in WAND_ENDPOINTS if k in r] for c, r in frame.items()}
+                    for f, frame in roles.items()}
+        self.wand_points = {
+            f: frame for f, frame in labelled.items()
+            if len(frame) >= 2 and all(len(pair) == 2 and pair[0][:2] != pair[1][:2]
+                                       for pair in frame.values())
+        }
+        self.wand_data_raw = raw
+        self.wand_data_filtered = labelled
+        self.wand_points_filtered = None
         self.per_frame_errors = {}
         self.points_3d = None
-        self.points_3d_frame_ids = []
         self.final_params = {}
-        
-        count_raw = 0
-        count_filtered = 0
-        
-        try:
-            with open(file_path, 'r', newline='') as f:
-                reader = csv.reader(f)
-                header = next(reader, None)
-                if not header: return False, "Empty file"
-                
-                # Header: ["Frame", "Camera", "Status", "PointIdx", "X", "Y", "Radius", "Metric"]
-                
-                for row in reader:
-                    if len(row) < 8: continue
-                    
-                    status = row[2]
-                    try:
-                        pt_idx = int(row[3])
-                        f_idx = int(row[0])
-                        c_idx = int(row[1])
-                        x = float(row[4])
-                        y = float(row[5])
-                        r = float(row[6])
-                        m = float(row[7])
-                    except (ValueError, IndexError): continue
-
-                    # Load Raw for resuming detection
-                    if status == "Raw":
-                        if f_idx not in self.wand_data_raw: self.wand_data_raw[f_idx] = {}
-                        if c_idx not in self.wand_data_raw[f_idx]: self.wand_data_raw[f_idx][c_idx] = []
-                        self.wand_data_raw[f_idx][c_idx].append([x,y,r,m])
-                        count_raw += 1
-                        
-                    # Load Filtered for direct calibration
-                    elif status.startswith("Filtered"):
-                        if f_idx not in self.wand_data_filtered: self.wand_data_filtered[f_idx] = {}
-                        if c_idx not in self.wand_data_filtered[f_idx]: self.wand_data_filtered[f_idx][c_idx] = []
-                        # Only keep first 2 points per camera per frame (deduplicate)
-                        if len(self.wand_data_filtered[f_idx][c_idx]) < 2:
-                            self.wand_data_filtered[f_idx][c_idx].append([x,y,r,m,status,pt_idx])
-                            count_filtered += 1
-            
-            # Post-process to build self.wand_points from filtered data
-            for f_idx, cam_dict in self.wand_data_filtered.items():
-                frame_pts = {}
-                frame_complete = True
-                
-                # Need at least 2 cameras
-                if len(cam_dict) < 2: continue
-
-                for c_idx, pts in cam_dict.items():
-                    # Check if we have both points
-                    if len(pts) != 2:
-                        frame_complete = False
-                        break
-                    
-                    # pts elements are [x, y, r, m, status]
-                    # We store them all to preserve the Label for refractive calibration
-                    frame_pts[c_idx] = pts
-                
-                if frame_complete:
-                     self.wand_points[f_idx] = frame_pts
-
-            print(f"Loaded {count_raw} raw, {count_filtered} filtered points. {len(self.wand_points)} valid frames ready for calibration.")
+        if self.wand_points:
             return True, f"Loaded {len(self.wand_points)} valid frames."
-            
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            return False, str(e)
+        if raw and not labelled:
+            return True, "The CSV contains raw detections only; no endpoint labels were saved."
+        return True, "No complete labelled Small/Large pairs in at least two cameras."
 
-    def export_wand_data(self, file_path):
-        """Export raw and filtered data to CSV."""
-        import csv
-        
+    def export_wand_data(self, file_path, *, raw_only=False, selected_frames=None):
+        """Publish complete CSV writes atomically; detector pairs are in Small/Large order."""
+        temporary = None
         try:
-            with open(file_path, 'w', newline='') as f:
-                writer = csv.writer(f)
-                # Header
-                writer.writerow(["Frame", "Camera", "Status", "PointIdx", "X", "Y", "Radius", "Metric"])
-                
-                # Write Raw Data
-                for f_idx, cam_data in self.wand_data_raw.items():
-                    for c_idx, pts in cam_data.items():
-                        for p_idx, pt in enumerate(pts):
-                            # pt = [x, y, r, m]
-                            x, y, r = pt[0], pt[1], pt[2]
-                            m = pt[3] if len(pt) > 3 else 0
-                            writer.writerow([f_idx, c_idx, "Raw", p_idx, f"{x:.3f}", f"{y:.3f}", f"{r:.3f}", f"{m:.4f}"])
-                
-                # Write Filtered Data
-                for f_idx, cam_data in self.wand_data_filtered.items():
-                    for c_idx, pts in cam_data.items():
-                        # pts = [small, large]
-                        if len(pts) >= 1:
-                            s = pts[0]
-                            writer.writerow([f_idx, c_idx, "Filtered_Small", 0, f"{s[0]:.3f}", f"{s[1]:.3f}", f"{s[2]:.3f}", f"{s[3] if len(s)>3 else 0:.4f}"])
-                        if len(pts) >= 2:
-                            l = pts[1]
-                            writer.writerow([f_idx, c_idx, "Filtered_Large", 1, f"{l[0]:.3f}", f"{l[1]:.3f}", f"{l[2]:.3f}", f"{l[3] if len(l)>3 else 0:.4f}"])
-
+            with tempfile.NamedTemporaryFile(mode="w", newline="", encoding="utf-8",
+                                             dir=Path(file_path).parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                writer = csv.writer(stream)
+                writer.writerow(WAND_CSV_HEADER)
+                for fid, cameras in self.wand_data_raw.items():
+                    for cam, points in cameras.items():
+                        for idx, point in enumerate(points):
+                            writer.writerow([fid, cam, "Raw", idx, *point[:3], point[3] if len(point) > 3 else 0])
+                filtered = self.wand_data_filtered if selected_frames is None else self.wand_points
+                if not raw_only:
+                    pairs_written = 0
+                    for fid, cameras in filtered.items():
+                        if selected_frames is not None and fid not in selected_frames:
+                            continue
+                        for cam, pair in cameras.items():
+                            if len(pair) != 2:
+                                raise ValueError(f"Incomplete wand pair in frame {fid}, camera {cam}.")
+                            roles = [point[4] if len(point) > 4 else WAND_ENDPOINTS[idx]
+                                     for idx, point in enumerate(pair)]
+                            if set(roles) != set(WAND_ENDPOINTS):
+                                raise ValueError(f"Invalid wand endpoint roles in frame {fid}, camera {cam}.")
+                            for role, point in zip(roles, pair):
+                                writer.writerow([fid, cam, role, WAND_ENDPOINTS.index(role),
+                                                 *point[:3], point[3] if len(point) > 3 else 0])
+                            pairs_written += 1
+                    if not pairs_written:
+                        raise ValueError("No labelled wand pairs are available for export.")
+            os.replace(temporary, file_path)
             return True, "Export successful"
-        except Exception as e:
-            return False, str(e)
-
+        except (OSError, ValueError, IndexError, csv.Error) as error:
+            return False, str(error)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def detect_single_frame(self, image_dict, wand_type="bright", min_radius=20, max_radius=200, sensitivity=0.85, detect_mode="fast"):
         """

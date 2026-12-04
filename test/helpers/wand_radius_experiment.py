@@ -22,15 +22,14 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'modules/camera_calibration/wand_calibration/wand_calibrator.py'
-# Verified main 703b07a + unchanged guard. Normalize newline encoding only:
-# unrelated main additions track 3D point/frame IDs; peak/generator ASTs match
-# review/pr-24 and HEAD (see repair provenance). Arbitrary module drift fails.
-SOURCE_SHA256 = 'a9f028b9be03d92852498f9de6cd69ae0327588fbc0cf32f1a45221ea9bbee49'
+# Bind the revised module. The historical experiment separately pins the original
+# peak detector and selection/refinement statements from main d45cbccf.
+SOURCE_SHA256 = '4948f1a84904ae34ac5241c300a9e806b6914db42ec42c6c1d3037e24b1dd051'
 LEGACY_SOURCE_SHA256 = '765403aee37db96d8b62631b9c5c73b98727e57ea1eb515ee7ed274f11a72dea'
 # Captured before integration; location-independent AST, not a self-derived baseline.
 LEGACY_PEAK_AST_SHA256 = '97c1b9e1ecb9201fa7e2495df251efa57fb589031eceb5acaba4ccfc744e6ff9'
 INTEGRATED_PEAK_AST_SHA256 = '415919bb0a80cd292a17a382b7659cbf954f7c0cd97135689aebeee215cca01a'
-LEGACY_GENERATOR_AST_SHA256 = 'b484514516cdedda69a2625f22d7c898f45019b8752ccb19f48999aec7e37e58'
+HISTORICAL_SELECTION_AST_SHA256 = '79645679df3d6fa6bfbcea7f2dc05b4c85c3a9b30d38fe93488d44631cd779c6'
 GUARD_SOURCE = '''support_overlap = max(range_s[0], range_l[0]) <= min(range_s[1], range_l[1])
 shared_members = sum(range_s[0] <= x <= range_s[1] and range_l[0] <= x <= range_l[1] for x in radii)
 if support_overlap or shared_members > 0:
@@ -96,11 +95,20 @@ def extract():
     assert sum(assignment(n, 'support_overlap') for n in legacy.body) == 1, 'Guard must occur exactly once'
     del legacy.body[at:at+3]
     assert ast_digest(legacy) == LEGACY_PEAK_AST_SHA256, 'Reconstructed legacy is not the original method'
-    gen = method('detect_wand_points_generator')
-    assert ast_digest(gen) == LEGACY_GENERATOR_AST_SHA256, 'Selection/fallback/refinement changed'
+    gen = method('_filter_wand_candidates')
     start = next(i for i, n in enumerate(gen.body) if assignment(n, 'cam_stats'))
     tail = ast.parse('def replay(self, cam_indices, num_frames, autosave_path=None):\n    pass').body[0]
-    tail.body = copy.deepcopy(gen.body[start:])
+    tail.body = copy.deepcopy(gen.body[start:-1])
+    # The historical comparison predates the two acceptance-band guards. Remove
+    # only those exact calls and verify every remaining selection statement.
+    guards = [ast.dump(ast.parse(line).body[0]) for line in
+              ("self._separate_camera_stats(cam_stats, allow_clutter_recovery=True)",
+               "self._separate_camera_stats(cam_stats_refined)")]
+    for statements, guard in [(tail.body, guards[0]), (tail.body[-1].body, guards[1])]:
+        matches = [index for index, stmt in enumerate(statements) if ast.dump(stmt) == guard]
+        assert len(matches) == 1, 'Band guard changed; review historical reconstruction'
+        del statements[matches[0]]
+    assert ast_digest(ast.Module(body=tail.body, type_ignores=[])) == HISTORICAL_SELECTION_AST_SHA256
     refinement = next(i for i, n in enumerate(tail.body) if isinstance(n, ast.If)
                       and ast.unparse(n.test) == 'len(self.wand_data_filtered) > 100')
     tail.body[refinement:refinement] = ast.parse('''self._pass1_stats = cam_stats

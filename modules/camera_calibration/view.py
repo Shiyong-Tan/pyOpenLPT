@@ -1961,8 +1961,18 @@ class CameraCalibrationView(QWidget):
         if not file_path:
             return
             
-        success, msg = self.wand_calibrator.load_wand_data_from_csv(file_path)
-        if success:
+        from copy import copy
+        candidate = copy(self.wand_calibrator)
+        success, msg = candidate.load_wand_data_from_csv(file_path)
+        if success and not candidate.wand_points and candidate.wand_data_raw:
+            answer = QMessageBox.question(
+                self, "Raw wand detections", msg + "\nRecover complete pairs with separate Small/Large radius bands?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            success, msg = candidate.recover_raw_wand_pairs()
+        if success and candidate.wand_points:
+            self.wand_calibrator = candidate
             self.error_table.setRowCount(0)
             self._update_3d_viz()
             # Ensure calibrator has access to cameras/size
@@ -5971,7 +5981,7 @@ class CameraCalibrationView(QWidget):
             self.wand_output_path_edit.setText(path)
 
     def _process_wand_frames(self, checked=False):
-        from .wand_calibration.wand_calibrator import WandCalibrator, WandDetectionWorker
+        from .wand_calibration.wand_calibrator import WandCalibrator, WandDetectionWorker, detection_resume_path
         from .widgets import ProcessingDialog
         from PySide6.QtWidgets import QMessageBox, QFileDialog, QDialog
         from PySide6.QtCore import QFileInfo
@@ -6003,7 +6013,7 @@ class CameraCalibrationView(QWidget):
 
         resume = False
         # 2. Check if file exists -> Resume?
-        if QFileInfo(autosave_path).exists():
+        if detection_resume_path(autosave_path).exists():
             # Ask user
             reply = QMessageBox.question(self, "Resume?", 
                                          f"File '{QFileInfo(autosave_path).fileName()}' exists.\nDo you want to RESUME processing from where it left off?\n\nYes: Resume (keep existing data)\nNo: Overwrite (restart)",
@@ -6070,26 +6080,10 @@ class CameraCalibrationView(QWidget):
                  self.populate_wand_table()
                  return # Done
              
-             # Check if we have partial data
-             has_data = False
-             if hasattr(self, 'wand_calibrator'):
-                 if hasattr(self.wand_calibrator, 'wand_data_raw') and len(self.wand_calibrator.wand_data_raw) > 0:
-                     has_data = True
-                 elif hasattr(self.wand_calibrator, 'wand_points') and len(self.wand_calibrator.wand_points) > 0:
-                     has_data = True
-             
-             if has_data:
-                 from PySide6.QtWidgets import QMessageBox, QFileDialog
-                 reply = QMessageBox.question(self, "Detection Failed", 
-                                              f"Error: {msg}\n\nHowever, partial data was captured ({len(self.wand_calibrator.wand_data_raw)} frames). Do you want to export it?",
-                                              QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-                 if reply == QMessageBox.StandardButton.Yes:
-                     path, _ = QFileDialog.getSaveFileName(self, "Save Rescue Data", "wand_rescue.csv", "CSV Files (*.csv)")
-                     if path:
-                         self.wand_calibrator.export_wand_data(path)
-             else:
-                 from PySide6.QtWidgets import QMessageBox
-                 QMessageBox.warning(self, "Detection Failed", msg)
+             from .wand_calibration.wand_calibrator import wand_checkpoint_path
+             checkpoint = wand_checkpoint_path(self.wand_output_path_edit.text().strip())
+             detail = f"\nRaw detections: {checkpoint}" if checkpoint.is_file() else ""
+             QMessageBox.warning(self, "Detection failed", msg + detail)
         # HZ_fix: results are auto-saved to the Output Path during processing, so
         # the redundant "Detection complete. Do you want to export?" prompt that
         # used to run here was removed.
@@ -6288,66 +6282,11 @@ class CameraCalibrationView(QWidget):
         
         self.last_save_dir = save_dir
             
-        # Collect data
-        all_rows = []
-        
-        # Columns: Frame, Camera, Status, PointIdx, X, Y, Radius, Metric
-        # Iterate over RAW points (superset)
-        for fid in sorted(raw_points.keys()):
-            is_kept = (fid in kept_frames)
-            
-            cams = raw_points[fid]
-            for cam_idx in sorted(cams.keys()):
-                pts_list = cams[cam_idx]
-                
-                # 1. Write RAW entries (ALL points)
-                for p_idx, pt in enumerate(pts_list):
-                    x, y = pt[0], pt[1]
-                    r = pt[2] if len(pt) > 2 else 0
-                    row = [fid, cam_idx, "Raw", p_idx, f"{x:.4f}", f"{y:.4f}", f"{r:.4f}", f"{0.0:.4f}"]
-                    all_rows.append(row)
-                
-                # 2. Write FILTERED entries (Only kept frames)
-                if is_kept and len(pts_list) >= 2:
-                    # Sort by radius to identify Small/Large
-                    # (Note: This assumes we are dealing with a standard 2-point wand)
-                    pts_sorted = sorted(pts_list, key=lambda p: p[2] if len(p) > 2 else 0)
-                    
-                    # We expect exactly 2 points for a valid wand frame.
-                    # If more, we might take the smallest and largest? 
-                    # For now, let's take the first two (Smallest) and label them? 
-                    # Or assume exactly 2.
-                    # Loader logic checks len(pts) != 2 => invalid. 
-                    # So we should probably output exactly 2 if we want it to work.
-                    
-                    # Let's take the smallest and the largest? Or just the first two?
-                    # Screenshot implies Small and Large.
-                    pt_small = pts_sorted[0]
-                    pt_large = pts_sorted[-1] # Largest
-                    
-                    # Small
-                    x, y, r = pt_small[0], pt_small[1], (pt_small[2] if len(pt_small)>2 else 0)
-                    row_s = [fid, cam_idx, "Filtered_Small", 0, f"{x:.4f}", f"{y:.4f}", f"{r:.4f}", f"{0.0:.4f}"]
-                    all_rows.append(row_s)
-                    
-                    # Large
-                    x, y, r = pt_large[0], pt_large[1], (pt_large[2] if len(pt_large)>2 else 0)
-                    row_l = [fid, cam_idx, "Filtered_Large", 1, f"{x:.4f}", f"{y:.4f}", f"{r:.4f}", f"{0.0:.4f}"]
-                    all_rows.append(row_l)
-                    
-        # Write
-        import csv
-        header = ["Frame", "Camera", "Status", "PointIdx", "X", "Y", "Radius", "Metric"]
-        
-        try:
-            with open(filepath, 'w', newline='') as f:
-                writer = csv.writer(f)
-                writer.writerow(header)
-                writer.writerows(all_rows)
-            
-            QMessageBox.information(self, "Success", f"Saved {len(all_rows)} points to:\n{filepath}")
-        except Exception as e:
-             QMessageBox.critical(self, "Error", f"Failed to save file:\n{e}")
+        ok, message = self.wand_calibrator.export_wand_data(filepath, selected_frames=kept_frames)
+        if ok:
+            QMessageBox.information(self, "Success", f"Saved wand points to:\n{filepath}")
+        else:
+            QMessageBox.critical(self, "Error", message)
 
     def _create_calibration_dialog(self):
         """Create a dialog with matplotlib cost plot."""
