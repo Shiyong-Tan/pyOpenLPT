@@ -924,21 +924,28 @@ class TrackingView(QWidget):
         return digest.hexdigest()
 
     @staticmethod
-    def _config_value_index(lines, header):
-        header_index = next(
-            (index for index, line in enumerate(lines) if header in line),
-            None,
-        )
-        if header_index is None:
-            return None
-        return next(
-            (
-                index for index in range(header_index + 1, len(lines))
-                if lines[index].strip()
-                and not lines[index].lstrip().startswith("#")
-            ),
-            None,
-        )
+    def _tracking_config(proj_dir, lines):
+        # Match the native master-config parser: comments and blank rows are optional.
+        values = [(row, value) for row, line in enumerate(lines)
+                  if (value := line.partition("#")[0].strip())]
+        try:
+            count = int(values[3][1])
+            output = 6 + 2 * count
+            types = [value.strip() for value in values[output + 1][1].split(",")]
+            resume = output + 2 + len(types)
+            if count < 1 or not all(types) or len(values) <= resume:
+                raise ValueError("missing camera, object, or resume flag")
+        except (IndexError, ValueError) as error:
+            raise ValueError(f"Incomplete tracking configuration: {error}") from error
+        def path(value):
+            return TrackingView._resolve_config_path(value, proj_dir)
+        return {
+            "output": path(values[output][1]), "types": types,
+            "camera_files": [path(v.partition(",")[0]) for _, v in values[4:4 + count]],
+            "image_lists": [path(v) for _, v in values[4 + count:4 + 2 * count]],
+            "object_configs": [path(v) for _, v in values[output + 2:resume]],
+            "resume_rows": [row for row, _ in values[resume:]],
+        }
 
     @staticmethod
     def _resolve_config_path(path, proj_dir):
@@ -961,73 +968,15 @@ class TrackingView(QWidget):
             return os.path.relpath(path, proj_dir).replace("\\", "/")
         return path.replace("\\", "/")
 
-    def _configured_paths(self, lines, proj_dir, header):
-        header_index = next(
-            (index for index, line in enumerate(lines) if header in line),
-            None,
-        )
-        if header_index is None:
-            return []
-        end = next(
-            (
-                index for index in range(header_index + 1, len(lines))
-                if lines[index].lstrip().startswith("#")
-            ),
-            len(lines),
-        )
-        paths = []
-        for line in lines[header_index + 1:end]:
-            value = line.strip()
-            if not value or value.startswith("#"):
-                continue
-            value = value.split(",", 1)[0].strip()
-            paths.append(self._resolve_config_path(value, proj_dir))
-        return paths
-
-    def _run_identity(self, proj_dir, lines):
+    def _run_identity(self, proj_dir, config):
         identity = {
             "schema_version": 1,
-            "master_config_sha256": self._sha256_file(
-                os.path.join(proj_dir, "config.txt")
-            ),
-            "camera_files": [],
-            "image_lists": [],
-            "object_configs": [],
+            "master_config_sha256": self._sha256_file(os.path.join(proj_dir, "config.txt")),
         }
-        sections = (
-            ("camera_files", "# Camera File Path"),
-            ("image_lists", "# Image File Path"),
-            ("object_configs", "# STB Config Files"),
-        )
-        for key, header in sections:
-            for path in self._configured_paths(lines, proj_dir, header):
-                if not os.path.isfile(path):
-                    raise FileNotFoundError(
-                        f"Cannot checkpoint missing run input: {path}"
-                    )
-                identity[key].append({
-                    "path": os.path.normcase(os.path.abspath(path)),
-                    "sha256": self._sha256_file(path),
-                })
+        for key in ("camera_files", "image_lists", "object_configs"):
+            identity[key] = [{"path": os.path.normcase(os.path.abspath(path)),
+                              "sha256": self._sha256_file(path)} for path in config[key]]
         return identity
-
-    def _project_output_and_objects(self, proj_dir, lines):
-        output_index = self._config_value_index(lines, "# Output Folder Path")
-        object_index = self._config_value_index(lines, "# Object Types")
-        if output_index is None or object_index is None:
-            raise ValueError(
-                "config.txt is missing its output-folder or object-type section"
-            )
-        output_dir = self._resolve_config_path(
-            lines[output_index].strip(), proj_dir
-        )
-        object_types = [
-            item.strip() for item in lines[object_index].strip().split(",")
-            if item.strip()
-        ]
-        if not object_types:
-            raise ValueError("config.txt contains no object types")
-        return output_dir, object_types
 
     @staticmethod
     def _checkpoint_required_files(frame, object_type):
@@ -1078,25 +1027,13 @@ class TrackingView(QWidget):
     def _prepare_checkpoint_run(self, proj_dir):
         """Write strict run identity and a resume-safe runtime config."""
         source_path = os.path.join(proj_dir, "config.txt")
-        with open(source_path, "r", encoding="utf-8") as source:
+        with open(source_path, encoding="utf-8-sig") as source:
             lines = source.readlines()
-        output_dir, object_types = self._project_output_and_objects(
-            proj_dir, lines
-        )
+        config = self._tracking_config(proj_dir, lines)
+        output_dir, object_types = config["output"], config["types"]
         os.makedirs(output_dir, exist_ok=True)
-        identity = self._run_identity(proj_dir, lines)
-
-        resume_value = self._config_value_index(
-            lines, "# Flag to load previous track files"
-        )
-        long_path_value = self._config_value_index(
-            lines, "# Path to active long track files"
-        )
-        short_path_value = self._config_value_index(
-            lines, "# Path to active short track files"
-        )
-        if resume_value is None or long_path_value is None:
-            raise ValueError("config.txt is missing its resume section")
+        identity = self._run_identity(proj_dir, config)
+        resume_value, *track_paths = config["resume_rows"]
 
         self.active_resume_frame = None
         if self.resume_checkpoint_cb.isChecked():
@@ -1105,8 +1042,8 @@ class TrackingView(QWidget):
             )
             if latest is None:
                 raise ValueError(
-                    "No complete safe checkpoint was found in the configured "
-                    "output folder."
+                    "No complete safe checkpoint with a recorded run identity was found "
+                    "in the configured output folder."
                 )
             resume_frame, checkpoint_folders = latest
             for checkpoint_dir in checkpoint_folders:
@@ -1124,9 +1061,14 @@ class TrackingView(QWidget):
             checkpoint_config_path = self._runtime_config_path(
                 checkpoint_folders[0], proj_dir
             ).rstrip("/") + "/"
-            lines[long_path_value] = checkpoint_config_path + "\n"
-            if short_path_value is not None:
-                lines[short_path_value] = checkpoint_config_path + "\n"
+            if track_paths:
+                for row in track_paths[:2]:
+                    lines[row] = checkpoint_config_path + "\n"
+            else:
+                # A fresh native config may end immediately after its resume flag.
+                if lines and not lines[-1].endswith(("\r", "\n")):
+                    lines[-1] += "\n"
+                lines.append(checkpoint_config_path + "\n")
             self.active_resume_frame = resume_frame
         else:
             # The explicit checkbox owns continuation. Stale manual values such
@@ -1241,102 +1183,16 @@ class TrackingView(QWidget):
             self.process.start(exe_path, [config_path])
 
     def _check_project_files(self, proj_dir, config_path=None):
-        """Verify existence of mandatory files/folders by parsing config.txt."""
-        errors = []
-        
-        config_path = config_path or os.path.join(proj_dir, "config.txt")
-        
-        # Check config.txt
-        if not os.path.exists(config_path):
-            errors.append("- Master config file (config.txt) is missing.")
-            return False, "\n".join(errors)
-        
-        # Parse config.txt for paths
-        camera_paths = []
-        image_paths = []
-        sub_config_path = None
-        
-        current_section = None
-        
-        with open(config_path, 'r') as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                
-                # Detect section headers
-                if '# Camera File Path' in line:
-                    current_section = 'camera'
-                    continue
-                elif '# Image File Path' in line:
-                    current_section = 'image'
-                    continue
-                elif '# STB Config Files' in line:
-                    current_section = 'stb_config'
-                    continue
-                elif line.startswith('#'):
-                    current_section = None  # Other section
-                    continue
-                
-                # Parse content lines
-                if current_section == 'camera':
-                    parts = line.split(',')
-                    if parts:
-                        cam_path = parts[0].strip()
-                        if cam_path.endswith('.txt'):
-                            if not os.path.isabs(cam_path):
-                                cam_path = os.path.normpath(os.path.join(proj_dir, cam_path))
-                            camera_paths.append(cam_path)
-                
-                elif current_section == 'image':
-                    img_path = line.strip()
-                    if img_path.endswith('.txt'):
-                        if not os.path.isabs(img_path):
-                            img_path = os.path.normpath(os.path.join(proj_dir, img_path))
-                        image_paths.append(img_path)
-                
-                elif current_section == 'stb_config':
-                    cfg_path = line.strip()
-                    if cfg_path.endswith('.txt'):
-                        if not os.path.isabs(cfg_path):
-                            cfg_path = os.path.normpath(os.path.join(proj_dir, cfg_path))
-                        sub_config_path = cfg_path
-        
-        # Check camera files
-        if not camera_paths:
-            errors.append("- No camera file paths found in config.txt (# Camera File Path section).")
-        else:
-            missing_cams = [p for p in camera_paths if not os.path.exists(p)]
-            if missing_cams:
-                for p in missing_cams[:3]:  # Show first 3
-                    errors.append(f"- Camera file not found: {p}")
-                if len(missing_cams) > 3:
-                    errors.append(f"  ... and {len(missing_cams) - 3} more missing camera files.")
-        
-        # Check image list files
-        if not image_paths:
-            errors.append("- No image file paths found in config.txt (# Image File Path section).")
-        else:
-            missing_imgs = [p for p in image_paths if not os.path.exists(p)]
-            if missing_imgs:
-                for p in missing_imgs[:3]:  # Show first 3
-                    errors.append(f"- Image list file not found: {p}")
-                if len(missing_imgs) > 3:
-                    errors.append(f"  ... and {len(missing_imgs) - 3} more missing image list files.")
-        
-        # Check sub-config (from config.txt or settings)
-        if sub_config_path:
-            if not os.path.exists(sub_config_path):
-                errors.append(f"- STB config file not found: {sub_config_path}")
-        elif self.settings_view:
-            obj_type = self.settings_view.obj_type_combo.currentText()
-            sub_config = f"{obj_type.lower()}Config.txt"
-            fallback_path = os.path.join(proj_dir, sub_config)
-            if not os.path.exists(fallback_path):
-                errors.append(f"- Sub-configuration file ({sub_config}) is missing. Please save configuration again.")
-
-        if errors:
-            return False, "\n".join(errors)
+        path = config_path or os.path.join(proj_dir, "config.txt")
+        try:
+            with open(path, encoding="utf-8-sig") as stream:
+                config = self._tracking_config(proj_dir, stream.readlines())
+            for key in ("camera_files", "image_lists", "object_configs"):
+                for filename in config[key]:
+                    if not os.path.isfile(filename):
+                        return False, f"Configured input file not found: {filename}"
+        except (OSError, ValueError) as error:
+            return False, str(error)
         return True, ""
 
     def _stop_tracking(self):
