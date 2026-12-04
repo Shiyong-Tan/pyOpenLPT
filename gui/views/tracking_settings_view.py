@@ -179,7 +179,6 @@ class TrackingSettingsView(QWidget):
         self.voxel_spin = QDoubleSpinBox()
         self.voxel_spin.setDecimals(6)
         self.voxel_spin.setRange(0.000001, 100)
-        self.voxel_spin.setValue(0.001)
         self.voxel_spin.valueChanged.connect(self._on_voxel_scale_changed)
         basic_grid.addWidget(self.voxel_spin, 5, 2)
 
@@ -264,6 +263,7 @@ class TrackingSettingsView(QWidget):
         # physical conversion synchronized when the user edits that extent.
         self.vol_x_min.valueChanged.connect(self._on_volume_x_changed)
         self.vol_x_max.valueChanged.connect(self._on_volume_x_changed)
+        self._on_volume_x_changed()
         
         # Object Type
         obj_group = QGroupBox("Object Settings")
