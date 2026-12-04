@@ -22,11 +22,13 @@ from PySide6.QtCore import Qt, Signal, QObject, QThread, Slot
 from PySide6.QtGui import QPixmap, QImage, QPainter, QPen, QColor
 
 from .widgets import RangeSlider, ProcessingDialog
+from .io import read_image, write_image
 from .core import (
     imadjust_opencv,
     apply_processing_pipeline_with_settings,
     gpu_preprocessing_available,
 )
+from gui.utils.sorting import natural_sorted_by_basename
 
 try:
     from pycine.raw import read_frames as pycine_read_frames
@@ -80,6 +82,8 @@ class PreprocessWorker(QObject):
         done = 0
         failed = 0
         write_failed = 0
+        gpu_fallback_count = 0
+        fallback_lock = threading.Lock()
 
         try:
             cv2.setNumThreads(1)
@@ -116,11 +120,7 @@ class PreprocessWorker(QObject):
                     f"GPU unavailable; exact CPU fallback: {detail}",
                 )
         else:
-            self.progress.emit(
-                0,
-                total,
-                "CPU-only preprocessing (significantly slower)",
-            )
+            self.progress.emit(0, total, "CPU-only preprocessing")
 
         # Split task types once
         cine_tasks = [t for t in self.tasks if t.get("is_cine", False)]
@@ -135,6 +135,7 @@ class PreprocessWorker(QObject):
             return self._stop
 
         def process_image_data(img, cam_idx):
+            nonlocal gpu_fallback_count
             if img is None:
                 return None
             bg = gpu_backgrounds.get(cam_idx)
@@ -148,6 +149,10 @@ class PreprocessWorker(QObject):
                         use_gpu=True,
                     )
                 except Exception:
+                    with fallback_lock:
+                        gpu_fallback_count += 1
+                    # Correctness-first fallback: retry this frame with the
+                    # authoritative CPU pipeline instead of losing output.
                     bg = self.settings["camera_backgrounds"].get(cam_idx)
             return _apply_processing_pipeline_with_settings(
                 img,
@@ -159,7 +164,7 @@ class PreprocessWorker(QObject):
 
         def process_file_task(task):
             src = task["src"]
-            img = cv2.imread(src, cv2.IMREAD_UNCHANGED)
+            img = read_image(src)
             if img is None:
                 return task, None, "read_failed"
             out = process_image_data(img, task["cam_idx"])
@@ -168,7 +173,7 @@ class PreprocessWorker(QObject):
             return task, out, "ok"
 
         def write_task(dst, img):
-            ok = cv2.imwrite(dst, img)
+            ok = write_image(dst, img)
             return bool(ok)
 
         def flush_one_write(pending_writes):
@@ -340,10 +345,13 @@ class PreprocessWorker(QObject):
 
         elapsed = max(time.time() - start_t, 1e-9)
         fps = done / elapsed
+        if gpu_fallback_count:
+            self.progress.emit(done, total, f"GPU preprocessing retried {gpu_fallback_count} frame(s) on CPU")
         self.finished.emit({
             "total": total,
             "processed": done,
             "failed": failed + write_failed,
+            "gpu_fallback_count": gpu_fallback_count,
             "stopped": bool(self._stop),
             "elapsed_sec": elapsed,
             "fps": fps,
@@ -527,7 +535,7 @@ class BackgroundWorker(QObject):
                 p = q + 1
 
         for i, _, path in non_cine_items:
-            img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+            img = read_image(path)
             if img is not None:
                 img_gray = self._to_gray_float32(img)
                 if img_gray is not None:
@@ -1182,9 +1190,7 @@ class ImagePreprocessingView(QWidget):
         self.denoise_check.stateChanged.connect(self._on_settings_changed)
         adjust_layout.addWidget(self.denoise_check, 2, 0, 1, 3)
 
-        self.preprocess_cpu_only_check = QCheckBox(
-            "CPU only (significantly slower)"
-        )
+        self.preprocess_cpu_only_check = QCheckBox("CPU only")
         self.preprocess_cpu_only_check.setChecked(False)
         self.preprocess_cpu_only_check.setToolTip(
             "Disable CUDA preprocessing and run the exact CPU pipeline only."
@@ -1352,7 +1358,7 @@ class ImagePreprocessingView(QWidget):
         print(f"pycine library status: {'Available' if pycine is not None else 'NOT FOUND'}")
         
         # 1. Try Rule 2 (Flat Cine) - cine files directly in root
-        root_cine_files = sorted([
+        root_cine_files = natural_sorted_by_basename([
             f for f in os.listdir(root_dir)
             if f.lower().endswith('.cine')
         ])
@@ -1386,7 +1392,7 @@ class ImagePreprocessingView(QWidget):
         else:
             # 2. Try Rule 1 (Subfolders with Cine) or Standard Images
             try:
-                subdirs = sorted([
+                subdirs = natural_sorted_by_basename([
                     d for d in os.listdir(root_dir) 
                     if os.path.isdir(os.path.join(root_dir, d))
                 ])
@@ -1400,7 +1406,7 @@ class ImagePreprocessingView(QWidget):
             
             for i, folder in enumerate(self.camera_folders):
                 # Check for images first
-                img_files = sorted([
+                img_files = natural_sorted_by_basename([
                     f for f in os.listdir(folder)
                     if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff'))
                 ])
@@ -1411,7 +1417,7 @@ class ImagePreprocessingView(QWidget):
                     total_images = min(total_images, len(img_files))
                 else:
                     # Look for Cine (Rule 1)
-                    cine_files = sorted([f for f in os.listdir(folder) if f.lower().endswith('.cine')])
+                    cine_files = natural_sorted_by_basename([f for f in os.listdir(folder) if f.lower().endswith('.cine')])
                     if cine_files and pycine:
                         cine_path = os.path.join(folder, cine_files[0])
                         try:
@@ -2005,9 +2011,6 @@ class ImagePreprocessingView(QWidget):
         sorted_items = [(cam_idx, images) for cam_idx, images in sorted(self.camera_images.items()) if images]
         if not sorted_items:
             raise ValueError("No loaded images were found for CLI generation.")
-        gui_uses_zero_based_cameras = any(cam_idx == 0 for cam_idx, _ in sorted_items)
-        if gui_uses_zero_based_cameras:
-            notes.append("GUI camera tabs are zero-based; the CLI command maps them to one-based cam1, cam2, ... outputs.")
 
         is_cine = all("#" in images[0] for _, images in sorted_items)
         if is_cine:
@@ -2041,13 +2044,12 @@ class ImagePreprocessingView(QWidget):
         else:
             if len(sorted_items) == 1:
                 cam_idx, images = sorted_items[0]
-                cli_cam_idx = cam_idx + 1 if gui_uses_zero_based_cameras else cam_idx
                 indices = self._selected_batch_indices(len(images))
                 if not indices:
                     raise ValueError("The selected batch range contains no images.")
                 for idx in indices:
                     cmd.extend(["--image", images[idx]])
-                cmd.extend(["--camera-index", str(cli_cam_idx)])
+                cmd.extend(["--camera-index", str(cam_idx)])
                 notes.append(
                     "For large TIFF batches, prefer --input-list instead of many --image arguments if an image-list file is available."
                 )
@@ -2057,8 +2059,7 @@ class ImagePreprocessingView(QWidget):
                     "so replace the placeholder --input-list paths below with your camera image list text files."
                 )
                 for cam_idx, _ in sorted_items:
-                    cli_cam_idx = cam_idx + 1 if gui_uses_zero_based_cameras else cam_idx
-                    cmd.extend(["--input-list", f"/path/to/cam{cli_cam_idx}ImageNames.txt"])
+                    cmd.extend(["--input-list", f"/path/to/cam{cam_idx}ImageNames.txt"])
 
         cmd.extend(["--output-dir", output_dir])
 
@@ -2287,7 +2288,7 @@ class ImagePreprocessingView(QWidget):
                 print(f"Error reading frame {frame_idx} from {file_path}: {e}")
                 return None
         else:
-            return cv2.imread(path, cv2.IMREAD_UNCHANGED)
+            return read_image(path)
 
         
     def _pause_batch_processing(self, paused):
@@ -2340,6 +2341,7 @@ class ImagePreprocessingView(QWidget):
             "Batch preprocessing done: "
             f"processed={summary.get('processed', 0)}/{summary.get('total', 0)}, "
             f"failed={summary.get('failed', 0)}, "
+            f"GPU-to-CPU retries={summary.get('gpu_fallback_count', 0)}, "
             f"elapsed={summary.get('elapsed_sec', 0.0):.2f}s, "
             f"fps={summary.get('fps', 0.0):.2f}"
         )

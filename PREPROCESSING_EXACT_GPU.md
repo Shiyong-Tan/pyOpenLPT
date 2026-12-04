@@ -3,7 +3,7 @@
 ## Scope
 
 GPU preprocessing is now attempted by default when CuPy can initialize a CUDA
-device.  The GUI and CLI both retain a `CPU only (significantly slower)` option.
+device.  The GUI offers `CPU only`, and the CLI accepts `--cpu-only`.
 Missing CuPy, an unavailable device, or a CUDA failure automatically retries the
 affected image through the authoritative CPU pipeline.
 

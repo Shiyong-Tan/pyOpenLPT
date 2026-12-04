@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
-import cv2
 import numpy as np
 
 from .core import (
@@ -20,7 +19,7 @@ from .core import (
     gpu_preprocessing_available,
     normalize_processing_settings,
 )
-from .io import PlannedFrameTask, load_task_image, write_image_list_file
+from .io import PlannedFrameTask, load_task_image, write_image, write_image_list_file
 
 
 ProgressCallback = Callable[[str, int, int, str], None]
@@ -36,6 +35,7 @@ class BatchProcessingResult:
     image_list_files: dict[int, Path]
     image_relpaths_by_camera: dict[int, list[str]]
     failures: list[str] = field(default_factory=list)
+    gpu_fallback_count: int = 0
 
 
 def _emit_progress(callback: ProgressCallback | None, stage: str, current: int, total: int, message: str) -> None:
@@ -55,11 +55,11 @@ def _process_single_task(
     backgrounds: dict[int, np.ndarray],
     gpu_backgrounds: dict[int, object] | None = None,
     use_gpu: bool = False,
-) -> tuple[int, PlannedFrameTask, str | None]:
+) -> tuple[int, PlannedFrameTask, str | None, bool]:
     """
-    Process a single task and return (task_index, task, error_message).
-    Returns error_message=None on success.
+    Return the task, error information and whether GPU processing needed a CPU retry.
     """
+    retried_on_cpu = False
     try:
         raw_img = load_task_image(task)
         bg = (
@@ -78,6 +78,10 @@ def _process_single_task(
         except Exception:
             if not use_gpu:
                 raise
+            retried_on_cpu = True
+            # The CPU implementation is authoritative. A CUDA/runtime failure
+            # retries the same frame there, so output pixels never depend on
+            # GPU availability.
             processed_img = apply_processing_pipeline_with_settings(
                 raw_img,
                 backgrounds.get(task.cam_idx),
@@ -86,13 +90,13 @@ def _process_single_task(
                 use_gpu=False,
             )
 
-        ok = cv2.imwrite(str(task.output_path), processed_img)
+        ok = write_image(task.output_path, processed_img)
         if not ok:
             raise RuntimeError(f"Failed to write processed image: {task.output_path}")
 
-        return (task_index, task, None)
+        return (task_index, task, None, retried_on_cpu)
     except Exception as exc:
-        return (task_index, task, str(exc))
+        return (task_index, task, str(exc), retried_on_cpu)
 
 
 def run_batch_processing(
@@ -165,11 +169,8 @@ def run_batch_processing(
             )
     else:
         _emit_progress(
-            progress_callback,
-            "mode",
-            0,
-            len(tasks),
-            "CPU-only preprocessing (significantly slower)",
+            progress_callback, "mode", 0, len(tasks),
+            "CPU-only preprocessing",
         )
 
     if workers < 0:
@@ -193,6 +194,7 @@ def run_batch_processing(
     failures: list[str] = []
     processed_count = 0
     failed_count = 0
+    gpu_fallback_count = 0
     total = len(tasks)
 
     # Track results by original task index to preserve order
@@ -201,15 +203,12 @@ def run_batch_processing(
     if workers <= 1:
         # Sequential processing (original behavior)
         for current, task in enumerate(tasks, start=1):
-            task_index, task, error = _process_single_task(
-                task,
-                current - 1,
-                normalized_settings,
-                backgrounds,
-                gpu_backgrounds,
-                use_gpu,
+            task_index, task, error, retried_on_cpu = _process_single_task(
+                task, current - 1, normalized_settings, backgrounds,
+                gpu_backgrounds, use_gpu,
             )
             results_by_index[task_index] = (task, error)
+            gpu_fallback_count += int(retried_on_cpu)
 
             if error is None:
                 processed_count += 1
@@ -240,8 +239,9 @@ def run_batch_processing(
             # Collect results as they complete
             completed = 0
             for future in as_completed(future_to_index):
-                task_index, task, error = future.result()
+                task_index, task, error, retried_on_cpu = future.result()
                 results_by_index[task_index] = (task, error)
+                gpu_fallback_count += int(retried_on_cpu)
                 completed += 1
 
                 if error is None:
@@ -267,10 +267,13 @@ def run_batch_processing(
     cameras = sorted(image_relpaths_by_camera)
     list_total = len(cameras)
     for current, cam_idx in enumerate(cameras, start=1):
-        image_list_path = output_dir / f"cam{cam_idx}_image_list.txt"
+        image_list_path = output_dir / f"cam{cam_idx}ImageNames.txt"
         image_list_files[cam_idx] = write_image_list_file(image_list_path, image_relpaths_by_camera[cam_idx])
         _emit_progress(progress_callback, "write_lists", current, list_total, f"Wrote image list for cam{cam_idx}")
 
+    if gpu_fallback_count:
+        _emit_progress(progress_callback, "mode", total, total,
+                       f"GPU preprocessing retried {gpu_fallback_count} frame(s) on CPU")
     return BatchProcessingResult(
         output_dir=output_dir,
         processed_count=processed_count,
@@ -278,4 +281,5 @@ def run_batch_processing(
         image_list_files=image_list_files,
         image_relpaths_by_camera={cam_idx: list(paths) for cam_idx, paths in image_relpaths_by_camera.items()},
         failures=failures,
+        gpu_fallback_count=gpu_fallback_count,
     )
